@@ -1,0 +1,1471 @@
+import { DragEvent, FormEvent, useEffect, useRef, useState } from "react";
+import { Lottie } from "lottie-react";
+import { JarvisHud } from "./JarvisHud";
+import aiOrbAnimation from "./lottie/ai-orb.json";
+import thinkingDotsAnimation from "./lottie/thinking-dots.json";
+import voiceWaveAnimation from "./lottie/voice-wave.json";
+
+interface UploadResult {
+  filename: string;
+  chunks: number;
+}
+
+interface ProviderInfo {
+  id: string;
+  label: string;
+  default_model: string;
+  models: string[];
+  configured: boolean;
+}
+
+interface VoiceOption {
+  id: string;
+  label: string;
+}
+
+interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+  sources?: string[];
+}
+
+interface ConversationSummary {
+  id: string;
+  title: string;
+  provider: string;
+  model: string;
+  updated_at: string;
+}
+
+const STARTER_PROMPTS = [
+  "Summarize the key services and products.",
+  "What are the company contact details?",
+  "Tell me about the company background.",
+];
+
+function groupConversationsByDate(items: ConversationSummary[]) {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const oneDay = 86400000;
+
+  const groups: { label: string; items: ConversationSummary[] }[] = [
+    { label: "Today", items: [] },
+    { label: "Yesterday", items: [] },
+    { label: "Previous 7 Days", items: [] },
+    { label: "Older", items: [] },
+  ];
+
+  for (const item of items) {
+    const ts = new Date(item.updated_at).getTime();
+    if (ts >= startOfToday) {
+      groups[0].items.push(item);
+    } else if (ts >= startOfToday - oneDay) {
+      groups[1].items.push(item);
+    } else if (ts >= startOfToday - 7 * oneDay) {
+      groups[2].items.push(item);
+    } else {
+      groups[3].items.push(item);
+    }
+  }
+  return groups.filter((g) => g.items.length > 0);
+}
+
+function renderInline(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|https?:\/\/[^\s)]+)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={i}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={i}
+          style={{
+            background: "rgba(148, 163, 184, 0.16)",
+            padding: "1px 5px",
+            borderRadius: 4,
+            fontSize: "0.9em",
+          }}
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (/^https?:\/\//.test(part)) {
+      return (
+        <a
+          key={i}
+          href={part}
+          target="_blank"
+          rel="noreferrer"
+          style={{ color: "var(--accent)", textDecoration: "underline" }}
+        >
+          {part}
+        </a>
+      );
+    }
+    return part;
+  });
+}
+
+function FormattedMessage({ content }: { content: string }) {
+  const lines = content.split("\n");
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      {lines.map((rawLine, idx) => {
+        const line = rawLine.trim();
+        if (!line) return <div key={idx} style={{ height: 4 }} />;
+        const headingMatch = line.match(/^#{1,4}\s+(.*)$/);
+        if (headingMatch) {
+          return (
+            <div key={idx} style={{ fontWeight: 700, fontSize: 14.5, marginTop: 4 }}>
+              {renderInline(headingMatch[1])}
+            </div>
+          );
+        }
+        const bulletMatch = line.match(/^[-*•]\s+(.*)$/);
+        if (bulletMatch) {
+          return (
+            <div key={idx} style={{ display: "flex", gap: 8, paddingLeft: 4 }}>
+              <span style={{ color: "var(--accent)", fontWeight: 700 }}>•</span>
+              <span>{renderInline(bulletMatch[1])}</span>
+            </div>
+          );
+        }
+        return <div key={idx}>{renderInline(line)}</div>;
+      })}
+    </div>
+  );
+}
+
+export default function App() {
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [selectedProvider, setSelectedProvider] = useState("openrouter");
+  const [selectedModel, setSelectedModel] = useState("nvidia/nemotron-3.5-lightning:free");
+  const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [selectedVoice, setSelectedVoice] = useState("en-IN-NeerjaNeural");
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [historySearch, setHistorySearch] = useState("");
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [speakingIdx, setSpeakingIdx] = useState<number | null>(null);
+  const [jarvisMode, setJarvisMode] = useState(false);
+  const [contextMode, setContextMode] = useState<"low" | "high">("low");
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    return localStorage.getItem("ui-theme") === "light" ? "light" : "dark";
+  });
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
+  const vadAudioCtxRef = useRef<AudioContext | null>(null);
+  const jarvisModeRef = useRef(false);
+  const autoSpeakRef = useRef(false);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const conversationIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    jarvisModeRef.current = jarvisMode;
+  }, [jarvisMode]);
+
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeak;
+  }, [autoSpeak]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+  }, [conversationId]);
+
+  const loadConversations = async () => {
+    try {
+      const res = await fetch("/api/conversations");
+      const data = await res.json();
+      if (Array.isArray(data.conversations)) {
+        setConversations(data.conversations);
+      }
+    } catch {
+      // Ignore if backend is starting
+    }
+  };
+
+  useEffect(() => {
+    void loadConversations();
+    fetch("/api/voices")
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data.voices)) {
+          setVoices(data.voices);
+          if (data.default_voice) setSelectedVoice(data.default_voice);
+        }
+      })
+      .catch(() => {
+        // Fallback to default Indian English voice
+      });
+    fetch("/api/models")
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data.providers)) {
+          setProviders(data.providers);
+          const configuredDefault =
+            data.providers.find((p: ProviderInfo) => p.id === data.default_provider && p.configured) ||
+            data.providers.find((p: ProviderInfo) => p.configured && p.id !== "ollama") ||
+            data.providers.find((p: ProviderInfo) => p.id === data.default_provider);
+          if (configuredDefault) {
+            setSelectedProvider(configuredDefault.id);
+            setSelectedModel(configuredDefault.default_model);
+          }
+        }
+      })
+      .catch(() => {
+        // Fallback to defaults if /api/models is unreachable during startup
+      });
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("ui-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, sending]);
+
+  useEffect(() => {
+    return () => {
+      if (vadTimerRef.current) window.clearInterval(vadTimerRef.current);
+      if (vadAudioCtxRef.current) void vadAudioCtxRef.current.close();
+      audioPlayerRef.current?.pause();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
+
+  const handleProviderChange = (providerId: string) => {
+    setSelectedProvider(providerId);
+    const match = providers.find((p) => p.id === providerId);
+    if (match) {
+      setSelectedModel(match.default_model);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    const dropped = e.dataTransfer.files?.[0];
+    if (dropped) {
+      setSelectedFile(dropped);
+      setUploadError(null);
+    }
+  };
+
+  const handleUpload = async () => {
+    if (!selectedFile) return;
+    setUploading(true);
+    setUploadError(null);
+    setUploadResult(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", selectedFile);
+
+      const response = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.detail || "Upload failed");
+      }
+
+      setUploadResult({ filename: data.filename, chunks: data.chunks });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Upload failed";
+      setUploadError(msg);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const speakText = async (text: string, messageIndex: number) => {
+    const cleanText = text.replace(/[*_`#>-]/g, " ").replace(/\s+/g, " ").trim();
+    if (!cleanText) return;
+
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      audioPlayerRef.current = null;
+    }
+
+    setSpeakingIdx(messageIndex);
+    try {
+      const response = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: cleanText, voice: selectedVoice }),
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || "TTS failed");
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audioPlayerRef.current = audio;
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        setSpeakingIdx((curr) => (curr === messageIndex ? null : curr));
+        if (jarvisModeRef.current) {
+          window.setTimeout(() => {
+            if (jarvisModeRef.current && mediaRecorderRef.current?.state !== "recording") {
+              void toggleRecording();
+            }
+          }, 300);
+        }
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        setSpeakingIdx((curr) => (curr === messageIndex ? null : curr));
+      };
+      await audio.play();
+    } catch (err) {
+      setSpeakingIdx(null);
+      const msg = err instanceof Error ? err.message : "TTS failed";
+      setChatError(msg);
+    }
+  };
+
+  const copyText = async (text: string, idx: number) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIdx(idx);
+      window.setTimeout(() => setCopiedIdx((curr) => (curr === idx ? null : curr)), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const startNewChat = () => {
+    setConversationId(null);
+    setMessages([]);
+    setChatError(null);
+    audioPlayerRef.current?.pause();
+    setSpeakingIdx(null);
+  };
+
+  const openConversation = async (id: string) => {
+    try {
+      const res = await fetch(`/api/conversations/${id}`);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Failed to load conversation");
+      }
+      setConversationId(data.id);
+      setMessages(Array.isArray(data.messages) ? data.messages : []);
+      if (data.provider) setSelectedProvider(data.provider);
+      if (data.model) setSelectedModel(data.model);
+      setChatError(null);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Failed to load conversation");
+    }
+  };
+
+  const removeConversation = async (id: string) => {
+    try {
+      await fetch(`/api/conversations/${id}`, { method: "DELETE" });
+      if (conversationId === id) {
+        startNewChat();
+      }
+      await loadConversations();
+    } catch {
+      // Ignore delete error
+    }
+  };
+
+  const commitRename = async (id: string) => {
+    const clean = editingTitle.trim();
+    setEditingConvId(null);
+    if (!clean) return;
+    try {
+      await fetch(`/api/conversations/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: clean }),
+      });
+      await loadConversations();
+    } catch {
+      // Ignore rename error
+    }
+  };
+
+  const sendMessage = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || sending) return;
+
+    const currentMessages = messagesRef.current;
+    const priorHistory = currentMessages.map(({ role, content }) => ({ role, content }));
+    const userMsg: ChatMessage = { role: "user", content: trimmed };
+    const assistantPlaceholder: ChatMessage = { role: "assistant", content: "", sources: [] };
+    const assistantIdx = currentMessages.length + 1;
+    setMessages([...currentMessages, userMsg, assistantPlaceholder]);
+    setInput("");
+    setChatError(null);
+    setSending(true);
+
+    let fullReply = "";
+
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: trimmed,
+          history: priorHistory,
+          provider: selectedProvider,
+          model: selectedModel,
+          context_mode: contextMode,
+          conversation_id: conversationIdRef.current,
+        }),
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || "Chat request failed");
+      }
+
+      if (!response.body) {
+        throw new Error("Streaming response body is unavailable.");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() ?? "";
+
+        for (const rawEvent of events) {
+          const dataLine = rawEvent.split("\n").find((line) => line.startsWith("data: "));
+          if (!dataLine) continue;
+
+          const payload = JSON.parse(dataLine.slice(6));
+          if (payload.type === "sources") {
+            if (payload.conversation_id) {
+              setConversationId(payload.conversation_id);
+            }
+            setMessages((prev) => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  sources: Array.isArray(payload.sources) ? payload.sources : [],
+                };
+              }
+              return updated;
+            });
+          } else if (payload.type === "token") {
+            const token = payload.token ?? "";
+            fullReply += token;
+            setMessages((prev) => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  content: last.content + token,
+                };
+              }
+              return updated;
+            });
+          } else if (payload.type === "error") {
+            throw new Error(payload.detail || "Chat streaming failed");
+          }
+        }
+      }
+
+      if ((autoSpeakRef.current || jarvisModeRef.current) && fullReply.trim()) {
+        void speakText(fullReply, assistantIdx);
+      } else if (jarvisModeRef.current) {
+        window.setTimeout(() => {
+          if (jarvisModeRef.current && mediaRecorderRef.current?.state !== "recording") {
+            void toggleRecording();
+          }
+        }, 300);
+      }
+      void loadConversations();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Chat request failed";
+      setChatError(msg);
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (last?.role === "assistant" && !last.content) {
+          return prev.slice(0, -1);
+        }
+        return prev;
+      });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSend = async (e: FormEvent) => {
+    e.preventDefault();
+    await sendMessage(input);
+  };
+
+  const stopVadMonitor = () => {
+    if (vadTimerRef.current !== null) {
+      window.clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    if (vadAudioCtxRef.current) {
+      void vadAudioCtxRef.current.close();
+      vadAudioCtxRef.current = null;
+    }
+  };
+
+  const toggleRecording = async () => {
+    if (recording) {
+      stopVadMonitor();
+      mediaRecorderRef.current?.stop();
+      return;
+    }
+
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      setSpeakingIdx(null);
+    }
+
+    setChatError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+
+      // Auto-stop after 1.3s of silence once speech is detected
+      try {
+        const audioCtx = new AudioContext();
+        vadAudioCtxRef.current = audioCtx;
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+        const samples = new Uint8Array(analyser.fftSize);
+        let hasSpoken = false;
+        let lastSpeechAt = Date.now();
+
+        vadTimerRef.current = window.setInterval(() => {
+          if (recorder.state !== "recording") return;
+          analyser.getByteTimeDomainData(samples);
+          let sum = 0;
+          for (let i = 0; i < samples.length; i++) {
+            const v = (samples[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / samples.length);
+          if (rms > 0.025) {
+            hasSpoken = true;
+            lastSpeechAt = Date.now();
+          } else if (hasSpoken && Date.now() - lastSpeechAt > 1300) {
+            stopVadMonitor();
+            recorder.stop();
+          }
+        }, 100);
+      } catch {
+        // Fallback to manual stop if AudioContext is unavailable
+      }
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        stopVadMonitor();
+        setRecording(false);
+        stream.getTracks().forEach((track) => track.stop());
+        micStreamRef.current = null;
+
+        const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        if (audioBlob.size === 0) return;
+
+        setTranscribing(true);
+        try {
+          const formData = new FormData();
+          formData.append("audio", audioBlob, "recording.webm");
+          const res = await fetch("/api/stt", { method: "POST", body: formData });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.detail || "Speech recognition failed");
+          }
+          if (data.text?.trim()) {
+            await sendMessage(data.text);
+          } else if (jarvisModeRef.current) {
+            void toggleRecording();
+          } else {
+            setChatError("No speech detected. Please try again.");
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Speech recognition failed";
+          setChatError(msg);
+        } finally {
+          setTranscribing(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch (err) {
+      stopVadMonitor();
+      const msg = err instanceof Error ? err.message : "Microphone access denied";
+      setChatError(msg);
+    }
+  };
+
+  const currentProvider = providers.find((p) => p.id === selectedProvider);
+  const filteredConversations = historySearch.trim()
+    ? conversations.filter((c) =>
+        c.title.toLowerCase().includes(historySearch.trim().toLowerCase())
+      )
+    : conversations;
+  const groupedConversations = groupConversationsByDate(filteredConversations);
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="glass-card anim-card" style={styles.brandCard}>
+          <div style={{ width: 40, height: 40, flexShrink: 0 }}>
+            <Lottie src={aiOrbAnimation} autoplay loop style={{ width: "100%", height: "100%" }} />
+          </div>
+          <div style={{ flex: 1 }}>
+            <div style={styles.brandTitle}>AI Knowledge Studio</div>
+            <div style={styles.brandSub}>RAG · Voice · History</div>
+          </div>
+          <button
+            type="button"
+            onClick={startNewChat}
+            className="btn btn-primary"
+            style={{ padding: "7px 11px", fontSize: 12 }}
+          >
+            + New
+          </button>
+        </div>
+
+        <div
+          className="glass-card anim-card"
+          style={{ animationDelay: "40ms", display: "flex", flexDirection: "column", flex: 1, minHeight: 220 }}
+        >
+          <div style={styles.savedHeader}>
+            <div style={styles.sectionLabel}>Chat History</div>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{conversations.length}</span>
+          </div>
+          <input
+            type="text"
+            value={historySearch}
+            onChange={(e) => setHistorySearch(e.target.value)}
+            placeholder="Search chats..."
+            className="field-control"
+            style={{ padding: "7px 10px", fontSize: 12.5, marginBottom: 10 }}
+          />
+          {groupedConversations.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--text-muted)", margin: "auto 0", textAlign: "center" }}>
+              {historySearch ? "No matching chats." : "No conversations yet. Start asking!"}
+            </div>
+          ) : (
+            <div style={styles.convList}>
+              {groupedConversations.map((group) => (
+                <div key={group.label} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div style={styles.groupLabel}>{group.label}</div>
+                  {group.items.map((conv) => {
+                    const isActive = conv.id === conversationId;
+                    const isEditing = conv.id === editingConvId;
+                    return (
+                      <div
+                        key={conv.id}
+                        style={{
+                          ...styles.convItem,
+                          background: isActive ? "rgba(99, 102, 241, 0.14)" : "var(--bg-chip)",
+                          borderColor: isActive ? "var(--accent)" : "var(--border-subtle)",
+                        }}
+                      >
+                        {isEditing ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingTitle}
+                            onChange={(e) => setEditingTitle(e.target.value)}
+                            onBlur={() => void commitRename(conv.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void commitRename(conv.id);
+                              if (e.key === "Escape") setEditingConvId(null);
+                            }}
+                            className="field-control"
+                            style={{ padding: "4px 8px", fontSize: 12.5, flex: 1 }}
+                          />
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void openConversation(conv.id)}
+                              style={styles.convBtn}
+                              title={conv.title}
+                            >
+                              <span style={styles.convTitle}>{conv.title}</span>
+                              <span style={styles.convMeta}>
+                                {conv.provider} · {conv.model.split("/").pop()}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingConvId(conv.id);
+                                setEditingTitle(conv.title);
+                              }}
+                              style={styles.convAction}
+                              title="Rename"
+                            >
+                              ✎
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void removeConversation(conv.id)}
+                              style={styles.convAction}
+                              title="Delete"
+                            >
+                              ×
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <details className="glass-card anim-card" style={{ animationDelay: "80ms" }}>
+          <summary style={{ ...styles.sectionLabel, marginBottom: 0, cursor: "pointer" }}>
+            Knowledge Base (pgvector)
+          </summary>
+          <div style={{ marginTop: 10 }}>
+            <div
+              className={`dropzone${dragging ? " dragging" : ""}`}
+              onClick={() => fileInputRef.current?.click()}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.pdf"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  setSelectedFile(e.target.files?.[0] ?? null);
+                  setUploadError(null);
+                }}
+              />
+              <div style={{ fontSize: 13, fontWeight: 500, color: "var(--text-primary)" }}>
+                {selectedFile ? selectedFile.name : "Drop .pdf or .txt here"}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
+                {selectedFile
+                  ? `${(selectedFile.size / 1024).toFixed(1)} KB · Click to change`
+                  : "or click to browse local files"}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleUpload}
+              disabled={!selectedFile || uploading}
+              className="btn btn-primary"
+              style={{ width: "100%", marginTop: 10 }}
+            >
+              {uploading ? (
+                <>
+                  <span className="spinner" />
+                  Indexing into pgvector...
+                </>
+              ) : (
+                "Upload & Index"
+              )}
+            </button>
+
+            {uploadResult && (
+              <div className="anim-msg" style={styles.successBox}>
+                Indexed <strong>{uploadResult.filename}</strong> ({uploadResult.chunks} chunks)
+              </div>
+            )}
+            {uploadError && (
+              <div className="anim-msg" style={styles.errorBox}>
+                {uploadError}
+              </div>
+            )}
+          </div>
+        </details>
+
+        <details className="glass-card anim-card" style={{ animationDelay: "120ms" }}>
+          <summary style={{ ...styles.sectionLabel, marginBottom: 0, cursor: "pointer" }}>
+            Model & Context ({contextMode.toUpperCase()})
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Provider</span>
+              <select
+                value={selectedProvider}
+                onChange={(e) => handleProviderChange(e.target.value)}
+                disabled={sending}
+                className="field-control"
+              >
+                {providers.length === 0 ? (
+                  <option value="openrouter">OpenRouter</option>
+                ) : (
+                  providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} {p.configured ? "✓" : "(key missing)"}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Model ID</span>
+              <input
+                type="text"
+                list="model-suggestions"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                disabled={sending}
+                className="field-control"
+                placeholder="Model name"
+              />
+              <datalist id="model-suggestions">
+                {currentProvider?.models.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </label>
+
+            <div style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Context Memory</span>
+              <div style={styles.segmentedWrap}>
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() => setContextMode("low")}
+                  className={`btn ${contextMode === "low" ? "btn-primary" : "btn-ghost"}`}
+                  style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+                >
+                  Low
+                </button>
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() => setContextMode("high")}
+                  className={`btn ${contextMode === "high" ? "btn-primary" : "btn-ghost"}`}
+                  style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+                >
+                  High
+                </button>
+              </div>
+              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {contextMode === "low"
+                  ? "Fast: 4 msgs · 3 RAG chunks · 1536 tokens"
+                  : "Deep: 16 msgs · 10 RAG chunks · 4096 tokens"}
+              </span>
+            </div>
+
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Voice (Indian / Tamil / Open-Source)</span>
+              <select
+                value={selectedVoice}
+                onChange={(e) => setSelectedVoice(e.target.value)}
+                className="field-control"
+              >
+                {voices.length === 0 ? (
+                  <option value="en-IN-NeerjaNeural">Indian English · Neerja (Female)</option>
+                ) : (
+                  voices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+          </div>
+        </details>
+      </aside>
+
+      <section className="chat-workspace">
+        <header style={styles.topBar}>
+          <div style={styles.modelPill}>
+            <span style={styles.liveDot} />
+            <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+              {currentProvider?.label ?? selectedProvider}
+            </span>
+            <span style={{ color: "var(--text-muted)" }}>/</span>
+            <span style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>{selectedModel}</span>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <button
+              type="button"
+              onClick={() => {
+                setJarvisMode(true);
+                jarvisModeRef.current = true;
+                if (!recording && !sending && !transcribing) {
+                  void toggleRecording();
+                }
+              }}
+              className="btn btn-primary"
+              style={{
+                padding: "7px 12px",
+                fontSize: 12.5,
+                background: "linear-gradient(135deg, #0ea5e9, #06b6d4)",
+              }}
+            >
+              ⚡ Jarvis Mode
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              className="btn btn-ghost"
+              style={{ padding: "7px 12px", fontSize: 12.5 }}
+            >
+              {theme === "dark" ? "☀ Light" : "🌙 Dark"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAutoSpeak((v) => {
+                  const next = !v;
+                  if (!next) {
+                    audioPlayerRef.current?.pause();
+                    setSpeakingIdx(null);
+                  }
+                  return next;
+                });
+              }}
+              className={`btn ${autoSpeak ? "btn-speaker-on" : "btn-ghost"}`}
+              style={{ padding: "7px 12px", fontSize: 12.5 }}
+            >
+              {autoSpeak ? "🔊 Speaker: ON" : "🔇 Speaker: OFF"}
+            </button>
+            {messages.length > 0 && (
+              <button
+                type="button"
+                onClick={startNewChat}
+                className="btn btn-ghost"
+                style={{ padding: "7px 12px", fontSize: 12.5 }}
+              >
+                New Chat
+              </button>
+            )}
+          </div>
+        </header>
+
+        <div className="messages-scroll">
+          {messages.length === 0 ? (
+            <div className="anim-card" style={styles.emptyState}>
+              <div style={{ width: 88, height: 88 }}>
+                <Lottie src={aiOrbAnimation} autoplay loop style={{ width: "100%", height: "100%" }} />
+              </div>
+              <h2 style={{ margin: "12px 0 6px", fontSize: 20, fontWeight: 600 }}>
+                Ask anything from your knowledge base
+              </h2>
+              <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: 14, maxWidth: 420 }}>
+                Upload a PDF or text file in the sidebar, then type a question or click Speak.
+              </p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 18, maxWidth: 520 }}>
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="chip-btn"
+                    style={{ width: "auto" }}
+                    disabled={sending}
+                    onClick={() => void sendMessage(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            messages.map((msg, idx) => {
+              const isUser = msg.role === "user";
+              const isStreamingThis = sending && idx === messages.length - 1;
+              return (
+                <div
+                  key={idx}
+                  className="anim-msg"
+                  style={{
+                    display: "flex",
+                    gap: 12,
+                    alignItems: "flex-start",
+                    justifyContent: isUser ? "flex-end" : "flex-start",
+                  }}
+                >
+                  {!isUser && <div style={styles.aiAvatar}>✦</div>}
+                  <div
+                    style={{
+                      ...styles.bubble,
+                      ...(isUser ? styles.userBubble : styles.assistantBubble),
+                    }}
+                  >
+                    <div>
+                      {msg.content ? (
+                        isUser ? (
+                          <div style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>
+                        ) : (
+                          <FormattedMessage content={msg.content} />
+                        )
+                      ) : isStreamingThis ? (
+                        <div style={{ width: 48, height: 18 }}>
+                          <Lottie src={thinkingDotsAnimation} autoplay loop style={{ width: "100%", height: "100%" }} />
+                        </div>
+                      ) : (
+                        ""
+                      )}
+                    </div>
+
+                    {!isUser && msg.content && !isStreamingThis && (
+                      <div style={styles.actionRow}>
+                        <button
+                          type="button"
+                          onClick={() => void speakText(msg.content, idx)}
+                          style={styles.miniBtn}
+                        >
+                          {speakingIdx === idx ? (
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <Lottie
+                                src={voiceWaveAnimation}
+                                autoplay
+                                loop
+                                style={{ width: 26, height: 16 }}
+                              />
+                              Speaking...
+                            </span>
+                          ) : (
+                            "🔊 Listen"
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void copyText(msg.content, idx)}
+                          style={styles.miniBtn}
+                        >
+                          {copiedIdx === idx ? "✓ Copied" : "Copy"}
+                        </button>
+                      </div>
+                    )}
+
+                    {!isUser && msg.sources && msg.sources.length > 0 && (
+                      <details style={styles.sourcesDetails}>
+                        <summary style={styles.sourcesSummary}>
+                          Retrieved {msg.sources.length} knowledge chunks
+                        </summary>
+                        <div style={styles.sourcesList}>
+                          {msg.sources.map((src, sIdx) => (
+                            <div key={sIdx} style={styles.sourceItem}>
+                              {src}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+
+        <div style={styles.composerWrap}>
+          {chatError && <div style={{ ...styles.errorBox, marginBottom: 10, marginTop: 0 }}>{chatError}</div>}
+          <form onSubmit={handleSend} style={styles.composerForm}>
+            <button
+              type="button"
+              onClick={() => {
+                jarvisModeRef.current = true;
+                setJarvisMode(true);
+                if (!recording && !sending && !transcribing) {
+                  void toggleRecording();
+                }
+              }}
+              disabled={sending || transcribing}
+              className={`btn ${recording ? "btn-recording" : "btn-ghost"}`}
+              style={{ whiteSpace: "nowrap" }}
+            >
+              {recording ? (
+                <>
+                  <Lottie src={voiceWaveAnimation} autoplay loop style={{ width: 26, height: 16 }} />
+                  Stop
+                </>
+              ) : transcribing ? (
+                <>
+                  <span className="spinner" />
+                  Transcribing...
+                </>
+              ) : (
+                "🎙 Speak"
+              )}
+            </button>
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              disabled={sending || recording || transcribing}
+              placeholder="Ask a question about your documents..."
+              className="field-control"
+              style={{ flex: 1, background: "transparent", border: "none", fontSize: 14 }}
+            />
+            <button
+              type="submit"
+              disabled={!input.trim() || sending || recording || transcribing}
+              className="btn btn-primary"
+            >
+              Send ↑
+            </button>
+          </form>
+        </div>
+      </section>
+
+      {jarvisMode && (
+        <JarvisHud
+          providerLabel={currentProvider?.label ?? selectedProvider}
+          model={selectedModel}
+          recording={recording}
+          transcribing={transcribing}
+          sending={sending}
+          isSpeaking={speakingIdx !== null}
+          stream={micStreamRef.current}
+          messages={messages}
+          error={chatError}
+          onToggleRecord={() => void toggleRecording()}
+          onStopSpeaking={() => {
+            audioPlayerRef.current?.pause();
+            setSpeakingIdx(null);
+          }}
+          onExit={() => {
+            jarvisModeRef.current = false;
+            setJarvisMode(false);
+            stopVadMonitor();
+            if (recording) mediaRecorderRef.current?.stop();
+            audioPlayerRef.current?.pause();
+            setSpeakingIdx(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+const styles: Record<string, React.CSSProperties> = {
+  brandCard: {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+  },
+  brandIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+    background: "linear-gradient(135deg, #6366f1, #06b6d4)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    fontSize: 18,
+    fontWeight: 700,
+    color: "#ffffff",
+    flexShrink: 0,
+  },
+  brandTitle: {
+    fontSize: 15,
+    fontWeight: 700,
+    color: "var(--text-primary)",
+  },
+  brandSub: {
+    fontSize: 11.5,
+    color: "var(--text-secondary)",
+    marginTop: 2,
+  },
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.06em",
+    color: "var(--text-secondary)",
+    marginBottom: 10,
+  },
+  fieldGroup: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 5,
+  },
+  fieldLabel: {
+    fontSize: 12,
+    color: "var(--text-body)",
+  },
+  segmentedWrap: {
+    display: "flex",
+    gap: 6,
+  },
+  savedHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  convList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 10,
+    flex: 1,
+    overflowY: "auto",
+    paddingRight: 2,
+  },
+  groupLabel: {
+    fontSize: 10.5,
+    fontWeight: 700,
+    textTransform: "uppercase",
+    letterSpacing: "0.05em",
+    color: "var(--text-muted)",
+    paddingLeft: 4,
+  },
+  convItem: {
+    display: "flex",
+    alignItems: "center",
+    background: "var(--bg-chip)",
+    border: "1px solid var(--border-subtle)",
+    borderRadius: 10,
+    padding: "6px 8px",
+    gap: 4,
+  },
+  convBtn: {
+    flex: 1,
+    minWidth: 0,
+    background: "transparent",
+    border: "none",
+    textAlign: "left",
+    cursor: "pointer",
+    padding: 0,
+    display: "flex",
+    flexDirection: "column",
+    gap: 2,
+    fontFamily: "inherit",
+  },
+  convTitle: {
+    fontSize: 12.5,
+    fontWeight: 500,
+    color: "var(--text-primary)",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+  },
+  convMeta: {
+    fontSize: 10.5,
+    color: "var(--text-muted)",
+  },
+  convAction: {
+    background: "transparent",
+    border: "none",
+    color: "var(--text-muted)",
+    cursor: "pointer",
+    fontSize: 13.5,
+    lineHeight: 1,
+    padding: "3px 4px",
+  },
+  topBar: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    padding: "14px 20px",
+    borderBottom: "1px solid var(--border-subtle)",
+    gap: 12,
+    flexWrap: "wrap",
+  },
+  modelPill: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 8,
+    background: "var(--bg-pill)",
+    border: "1px solid var(--border-subtle)",
+    borderRadius: 999,
+    padding: "6px 14px",
+    fontSize: 13,
+  },
+  liveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: "50%",
+    background: "#22c55e",
+    boxShadow: "0 0 8px rgba(34, 197, 94, 0.75)",
+  },
+  emptyState: {
+    margin: "auto",
+    textAlign: "center",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    padding: 24,
+  },
+  emptyIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 16,
+    background: "linear-gradient(135deg, rgba(99,102,241,0.2), rgba(6,182,212,0.16))",
+    border: "1px solid rgba(99, 102, 241, 0.35)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    fontSize: 22,
+    color: "var(--accent)",
+  },
+  aiAvatar: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    background: "linear-gradient(135deg, #6366f1, #06b6d4)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    fontSize: 13,
+    color: "#ffffff",
+    flexShrink: 0,
+    marginTop: 2,
+  },
+  bubble: {
+    maxWidth: "78%",
+    padding: "12px 16px",
+    borderRadius: 14,
+    fontSize: 14,
+    lineHeight: 1.55,
+  },
+  userBubble: {
+    background: "linear-gradient(135deg, #4f46e5, #6366f1)",
+    color: "#ffffff",
+    borderBottomRightRadius: 4,
+  },
+  assistantBubble: {
+    background: "var(--bg-assistant)",
+    border: "1px solid var(--border-subtle)",
+    color: "var(--text-primary)",
+    borderTopLeftRadius: 4,
+  },
+  actionRow: {
+    marginTop: 8,
+    display: "flex",
+    gap: 8,
+  },
+  miniBtn: {
+    background: "var(--bg-mini-btn)",
+    color: "var(--text-body)",
+    border: "1px solid var(--border-subtle)",
+    borderRadius: 6,
+    padding: "3px 9px",
+    fontSize: 11.5,
+    cursor: "pointer",
+    fontFamily: "inherit",
+  },
+  sourcesDetails: {
+    marginTop: 10,
+    borderTop: "1px solid var(--border-subtle)",
+    paddingTop: 8,
+  },
+  sourcesSummary: {
+    cursor: "pointer",
+    fontSize: 12,
+    color: "var(--text-secondary)",
+  },
+  sourcesList: {
+    marginTop: 8,
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+  },
+  sourceItem: {
+    fontSize: 12,
+    color: "var(--text-body)",
+    background: "var(--bg-source)",
+    border: "1px solid var(--border-subtle)",
+    padding: "8px 10px",
+    borderRadius: 8,
+    whiteSpace: "pre-wrap",
+  },
+  composerWrap: {
+    padding: "12px 20px 18px",
+    borderTop: "1px solid var(--border-subtle)",
+    background: "var(--bg-composer-bar)",
+  },
+  composerForm: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    background: "var(--bg-composer)",
+    border: "1px solid var(--border-subtle)",
+    borderRadius: 14,
+    padding: "6px 8px",
+  },
+  successBox: {
+    marginTop: 10,
+    padding: "9px 11px",
+    borderRadius: 10,
+    background: "var(--success-bg)",
+    border: "1px solid var(--success-border)",
+    color: "var(--success-text)",
+    fontSize: 12.5,
+  },
+  errorBox: {
+    marginTop: 10,
+    padding: "9px 11px",
+    borderRadius: 10,
+    background: "var(--error-bg)",
+    border: "1px solid var(--error-border)",
+    color: "var(--error-text)",
+    fontSize: 12.5,
+  },
+};

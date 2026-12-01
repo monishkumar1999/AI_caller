@@ -1,0 +1,22 @@
+NovaCloud AI - Product Sheet & FAQ
+
+Overview:
+NovaCloud AI is an automated voice and customer support platform for small and medium businesses.
+
+Plans & Pricing:
+- Starter Plan: $49 per month. Includes 1,000 voice minutes, 1 phone number, and email support.
+- Growth Plan: $149 per month. Includes 5,000 voice minutes, 5 phone numbers, CRM integrations, and priority chat support.
+- Enterprise Plan: Custom pricing. Includes unlimited phone numbers, dedicated account manager, custom SLA, and HIPAA compliance.
+- Free Trial: 14-day free trial with 100 voice minutes included. No credit card required.
+
+Key Features:
+- Sub-second voice response latency with natural-sounding voices.
+- Real-time call transcription and automatic call summaries.
+- Direct integrations with HubSpot, Salesforce, and Zendesk.
+- Custom knowledge base lookup from PDF and text documents.
+
+Support & Business Hours:
+- Live sales and onboarding team: Monday to Friday, 9:00 AM to 6:00 PM Eastern Time.
+- Automated 24/7 AI support line is always available.
+- Contact email: support@novacloud.example.com
+- Website: https://novacloud.example.com
