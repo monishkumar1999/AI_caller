@@ -1,6 +1,18 @@
 import { DragEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { Lottie } from "lottie-react";
 import { JarvisHud } from "./JarvisHud";
+import { AdminReportModal, AppointmentRecord } from "./components/AdminReportModal";
+import { CallModal } from "./components/CallModal";
+import {
+  AdminReportCard,
+  AppointmentSavedCard,
+  BookingFormCard,
+  EmailDraft,
+  EmailPreviewCard,
+  GraphTraceBar,
+  KnowledgeActionsCard,
+  UIBlock,
+} from "./components/GenerativeUI";
 import aiOrbAnimation from "./lottie/ai-orb.json";
 import thinkingDotsAnimation from "./lottie/thinking-dots.json";
 import voiceWaveAnimation from "./lottie/voice-wave.json";
@@ -23,10 +35,21 @@ interface VoiceOption {
   label: string;
 }
 
+interface AgentOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   sources?: string[];
+  agentLabel?: string;
+  graphTrace?: string[];
+  uiBlock?: UIBlock;
+  emailDraft?: EmailDraft;
+  appointment?: AppointmentRecord;
 }
 
 interface ConversationSummary {
@@ -38,9 +61,9 @@ interface ConversationSummary {
 }
 
 const STARTER_PROMPTS = [
-  "Summarize the key services and products.",
-  "What are the company contact details?",
-  "Tell me about the company background.",
+  "Summarize Mic & Mac's key products and services.",
+  "Draft an email to ramkumar@micandmac.net to book a demo.",
+  "Book an appointment for me or show the admin report.",
 ];
 
 function groupConversationsByDate(items: ConversationSummary[]) {
@@ -150,6 +173,8 @@ export default function App() {
   const [selectedModel, setSelectedModel] = useState("nvidia/nemotron-3.5-lightning:free");
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [selectedVoice, setSelectedVoice] = useState("en-IN-NeerjaNeural");
+  const [agents, setAgents] = useState<AgentOption[]>([]);
+  const [selectedAgent, setSelectedAgent] = useState("auto");
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
@@ -166,7 +191,11 @@ export default function App() {
   const [transcribing, setTranscribing] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [speakingIdx, setSpeakingIdx] = useState<number | null>(null);
+  const [ttsAnalyser, setTtsAnalyser] = useState<AnalyserNode | null>(null);
   const [jarvisMode, setJarvisMode] = useState(false);
+  const [adminReportOpen, setAdminReportOpen] = useState(false);
+  const [callModalOpen, setCallModalOpen] = useState(false);
+  const [appointmentCount, setAppointmentCount] = useState(0);
   const [contextMode, setContextMode] = useState<"low" | "high">("low");
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     return localStorage.getItem("ui-theme") === "light" ? "light" : "dark";
@@ -178,6 +207,8 @@ export default function App() {
   const micStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAudioCtxRef = useRef<AudioContext | null>(null);
+  const ttsAnalyserRef = useRef<AnalyserNode | null>(null);
   const vadTimerRef = useRef<number | null>(null);
   const vadAudioCtxRef = useRef<AudioContext | null>(null);
   const jarvisModeRef = useRef(false);
@@ -213,8 +244,22 @@ export default function App() {
     }
   };
 
+  const loadAppointmentCount = async () => {
+    try {
+      const res = await fetch("/api/appointments");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.summary && typeof data.summary.total === "number") {
+        setAppointmentCount(data.summary.total);
+      }
+    } catch {
+      // Ignore if backend is starting
+    }
+  };
+
   useEffect(() => {
     void loadConversations();
+    void loadAppointmentCount();
     fetch("/api/voices")
       .then((res) => res.json())
       .then((data) => {
@@ -225,6 +270,17 @@ export default function App() {
       })
       .catch(() => {
         // Fallback to default Indian English voice
+      });
+    fetch("/api/agents")
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data.agents)) {
+          setAgents(data.agents);
+          if (data.default_agent) setSelectedAgent(data.default_agent);
+        }
+      })
+      .catch(() => {
+        // Fallback to auto router
       });
     fetch("/api/models")
       .then((res) => res.json())
@@ -337,8 +393,39 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       audioPlayerRef.current = audio;
-      audio.onended = () => {
+
+      if (ttsAudioCtxRef.current) {
+        void ttsAudioCtxRef.current.close().catch(() => {});
+        ttsAudioCtxRef.current = null;
+        ttsAnalyserRef.current = null;
+      }
+      try {
+        const audioCtx = new AudioContext();
+        const source = audioCtx.createMediaElementSource(audio);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 128;
+        source.connect(analyser);
+        analyser.connect(audioCtx.destination);
+        ttsAudioCtxRef.current = audioCtx;
+        ttsAnalyserRef.current = analyser;
+        setTtsAnalyser(analyser);
+      } catch {
+        ttsAnalyserRef.current = null;
+        setTtsAnalyser(null);
+      }
+
+      const cleanupTtsAudio = () => {
         URL.revokeObjectURL(url);
+        setTtsAnalyser(null);
+        if (ttsAudioCtxRef.current) {
+          void ttsAudioCtxRef.current.close().catch(() => {});
+          ttsAudioCtxRef.current = null;
+          ttsAnalyserRef.current = null;
+        }
+      };
+
+      audio.onended = () => {
+        cleanupTtsAudio();
         setSpeakingIdx((curr) => (curr === messageIndex ? null : curr));
         if (jarvisModeRef.current) {
           window.setTimeout(() => {
@@ -349,7 +436,7 @@ export default function App() {
         }
       };
       audio.onerror = () => {
-        URL.revokeObjectURL(url);
+        cleanupTtsAudio();
         setSpeakingIdx((curr) => (curr === messageIndex ? null : curr));
       };
       await audio.play();
@@ -450,6 +537,7 @@ export default function App() {
           model: selectedModel,
           context_mode: contextMode,
           conversation_id: conversationIdRef.current,
+          agent: selectedAgent,
         }),
       });
 
@@ -490,6 +578,7 @@ export default function App() {
                 updated[updated.length - 1] = {
                   ...last,
                   sources: Array.isArray(payload.sources) ? payload.sources : [],
+                  agentLabel: payload.agent_label || undefined,
                 };
               }
               return updated;
@@ -504,6 +593,65 @@ export default function App() {
                 updated[updated.length - 1] = {
                   ...last,
                   content: last.content + token,
+                };
+              }
+              return updated;
+            });
+          } else if (payload.type === "email_draft" && payload.draft) {
+            setMessages((prev) => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  content: payload.clean_reply || last.content,
+                  emailDraft: {
+                    to: payload.draft.to ?? "",
+                    subject: payload.draft.subject ?? "",
+                    body: payload.draft.body ?? "",
+                    threadId: payload.thread_id || undefined,
+                    status: "pending",
+                  },
+                };
+              }
+              return updated;
+            });
+          } else if (payload.type === "graph_trace" && Array.isArray(payload.nodes)) {
+            setMessages((prev) => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  graphTrace: payload.nodes,
+                };
+              }
+              return updated;
+            });
+          } else if (payload.type === "ui_block" && payload.component) {
+            setMessages((prev) => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  uiBlock: {
+                    component: payload.component,
+                    data: payload.data,
+                  },
+                };
+              }
+              return updated;
+            });
+          } else if (payload.type === "appointment_saved" && payload.appointment) {
+            setAppointmentCount((c) => c + 1);
+            setMessages((prev) => {
+              const updated = [...prev];
+              const last = updated[updated.length - 1];
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  appointment: payload.appointment,
                 };
               }
               return updated;
@@ -536,6 +684,68 @@ export default function App() {
       });
     } finally {
       setSending(false);
+    }
+  };
+
+  const updateEmailDraft = (idx: number, patch: Partial<EmailDraft>) => {
+    setMessages((prev) => {
+      const updated = [...prev];
+      const target = updated[idx];
+      if (target?.emailDraft) {
+        updated[idx] = { ...target, emailDraft: { ...target.emailDraft, ...patch } };
+      }
+      return updated;
+    });
+  };
+
+  const approveAndSendEmail = async (idx: number) => {
+    const draft = messages[idx]?.emailDraft;
+    if (!draft || draft.status === "sending" || draft.status === "sent") return;
+
+    updateEmailDraft(idx, { status: "sending", error: undefined });
+    try {
+      const res = await fetch("/api/mail/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to: draft.to,
+          subject: draft.subject,
+          body: draft.body,
+          approved: true,
+          thread_id: draft.threadId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Failed to send email");
+      }
+      updateEmailDraft(idx, { status: "sent" });
+    } catch (err) {
+      updateEmailDraft(idx, {
+        status: "error",
+        error: err instanceof Error ? err.message : "Failed to send email",
+      });
+    }
+  };
+
+  const rejectEmailDraft = async (idx: number) => {
+    const draft = messages[idx]?.emailDraft;
+    if (!draft || draft.status === "sending" || draft.status === "sent") return;
+    updateEmailDraft(idx, { status: "rejected", error: undefined });
+    if (draft.threadId) {
+      void fetch("/api/mail/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to: draft.to || "cancelled@local",
+          subject: draft.subject || "Cancelled",
+          body: draft.body || "Cancelled",
+          approved: false,
+          thread_id: draft.threadId,
+        }),
+      }).catch(() => {
+        // Ignore network errors on cancel
+      });
     }
   };
 
@@ -659,8 +869,8 @@ export default function App() {
   const currentProvider = providers.find((p) => p.id === selectedProvider);
   const filteredConversations = historySearch.trim()
     ? conversations.filter((c) =>
-        c.title.toLowerCase().includes(historySearch.trim().toLowerCase())
-      )
+      c.title.toLowerCase().includes(historySearch.trim().toLowerCase())
+    )
     : conversations;
   const groupedConversations = groupConversationsByDate(filteredConversations);
 
@@ -917,6 +1127,26 @@ export default function App() {
             </div>
 
             <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Agent Mode</span>
+              <select
+                value={selectedAgent}
+                onChange={(e) => setSelectedAgent(e.target.value)}
+                disabled={sending}
+                className="field-control"
+              >
+                {agents.length === 0 ? (
+                  <option value="auto">Auto (Multi-Agent Router)</option>
+                ) : (
+                  agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+
+            <label style={styles.fieldGroup}>
               <span style={styles.fieldLabel}>Voice (Indian / Tamil / Open-Source)</span>
               <select
                 value={selectedVoice}
@@ -940,33 +1170,37 @@ export default function App() {
 
       <section className="chat-workspace">
         <header style={styles.topBar}>
-          <div style={styles.modelPill}>
-            <span style={styles.liveDot} />
-            <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-              {currentProvider?.label ?? selectedProvider}
-            </span>
-            <span style={{ color: "var(--text-muted)" }}>/</span>
-            <span style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>{selectedModel}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <div style={styles.modelPill}>
+              <span style={styles.liveDot} />
+              <span style={{ fontWeight: 700, color: "var(--text-primary)", fontSize: 12.5 }}>
+                LangGraph Studio
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>·</span>
+              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                {currentProvider?.label ?? selectedProvider}
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>/</span>
+              <span style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>{selectedModel}</span>
+            </div>
           </div>
 
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <button
               type="button"
-              onClick={() => {
-                setJarvisMode(true);
-                jarvisModeRef.current = true;
-                if (!recording && !sending && !transcribing) {
-                  void toggleRecording();
-                }
-              }}
+              onClick={() => setCallModalOpen(true)}
               className="btn btn-primary"
-              style={{
-                padding: "7px 12px",
-                fontSize: 12.5,
-                background: "linear-gradient(135deg, #0ea5e9, #06b6d4)",
-              }}
+              style={{ padding: "7px 12px", fontSize: 12.5 }}
             >
-              ⚡ Jarvis Mode
+              📞 Real Call
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminReportOpen(true)}
+              className="btn btn-ghost"
+              style={{ padding: "7px 12px", fontSize: 12.5 }}
+            >
+              📋 Admin Report{appointmentCount > 0 ? ` (${appointmentCount})` : ""}
             </button>
             <button
               type="button"
@@ -1055,6 +1289,12 @@ export default function App() {
                       ...(isUser ? styles.userBubble : styles.assistantBubble),
                     }}
                   >
+                    {!isUser && msg.agentLabel && (
+                      <div style={styles.agentBadge}>{msg.agentLabel}</div>
+                    )}
+                    {!isUser && msg.graphTrace && msg.graphTrace.length > 0 && (
+                      <GraphTraceBar nodes={msg.graphTrace} />
+                    )}
                     <div>
                       {msg.content ? (
                         isUser ? (
@@ -1070,6 +1310,52 @@ export default function App() {
                         ""
                       )}
                     </div>
+
+                    {!isUser && msg.emailDraft && (
+                      <EmailPreviewCard
+                        draft={msg.emailDraft}
+                        onUpdate={(patch) => updateEmailDraft(idx, patch)}
+                        onApprove={() => void approveAndSendEmail(idx)}
+                        onReject={() => void rejectEmailDraft(idx)}
+                      />
+                    )}
+
+                    {!isUser && msg.appointment && (
+                      <AppointmentSavedCard
+                        appointment={msg.appointment}
+                        onOpenReport={() => setAdminReportOpen(true)}
+                      />
+                    )}
+
+                    {!isUser && msg.uiBlock?.component === "booking_card" && (
+                      <BookingFormCard
+                        title={msg.uiBlock.data?.title}
+                        defaultTopic={msg.uiBlock.data?.defaultTopic}
+                        conversationId={conversationId}
+                        onSubmitToMail={(prompt) => void sendMessage(prompt)}
+                        onSaved={() => void loadAppointmentCount()}
+                        onOpenReport={() => setAdminReportOpen(true)}
+                      />
+                    )}
+
+                    {!isUser && msg.uiBlock?.component === "admin_report" && (
+                      <AdminReportCard
+                        initialSummary={msg.uiBlock.data?.summary}
+                        initialAppointments={msg.uiBlock.data?.appointments}
+                        onExpandModal={() => setAdminReportOpen(true)}
+                        onCountChange={(total) => setAppointmentCount(total)}
+                      />
+                    )}
+
+                    {!isUser && msg.uiBlock?.component === "knowledge_actions" && msg.content && !isStreamingThis && (
+                      <KnowledgeActionsCard
+                        onEmailSummary={() =>
+                          void sendMessage(
+                            `Draft an email to ramkumar@micandmac.net summarizing this:\n\n${msg.content.slice(0, 600)}`
+                          )
+                        }
+                      />
+                    )}
 
                     {!isUser && msg.content && !isStreamingThis && (
                       <div style={styles.actionRow}>
@@ -1174,6 +1460,21 @@ export default function App() {
         </div>
       </section>
 
+      <AdminReportModal
+        open={adminReportOpen}
+        onClose={() => setAdminReportOpen(false)}
+        onCountChange={(total) => setAppointmentCount(total)}
+      />
+
+      <CallModal
+        open={callModalOpen}
+        onClose={() => setCallModalOpen(false)}
+        provider={selectedProvider}
+        model={selectedModel}
+        contextMode={contextMode}
+        voice={selectedVoice}
+      />
+
       {jarvisMode && (
         <JarvisHud
           providerLabel={currentProvider?.label ?? selectedProvider}
@@ -1182,6 +1483,7 @@ export default function App() {
           transcribing={transcribing}
           sending={sending}
           isSpeaking={speakingIdx !== null}
+          ttsAnalyser={ttsAnalyser}
           stream={micStreamRef.current}
           messages={messages}
           error={chatError}
@@ -1400,6 +1702,36 @@ const styles: Record<string, React.CSSProperties> = {
     marginTop: 8,
     display: "flex",
     gap: 8,
+  },
+  agentBadge: {
+    display: "inline-block",
+    fontSize: 10.5,
+    fontWeight: 700,
+    letterSpacing: "0.04em",
+    color: "var(--accent)",
+    background: "rgba(99, 102, 241, 0.12)",
+    border: "1px solid rgba(99, 102, 241, 0.25)",
+    borderRadius: 999,
+    padding: "2px 8px",
+    marginBottom: 6,
+  },
+  mailCard: {
+    marginTop: 12,
+    padding: 12,
+    borderRadius: 12,
+    background: "var(--bg-source)",
+    border: "1px solid var(--border-subtle)",
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+  },
+  mailHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    fontSize: 12.5,
+    fontWeight: 700,
+    color: "var(--text-primary)",
   },
   miniBtn: {
     background: "var(--bg-mini-btn)",

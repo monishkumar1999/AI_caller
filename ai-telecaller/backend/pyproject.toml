@@ -13,6 +13,7 @@ dependencies = [
     "langchain-openai>=1.0.0",
     "langchain-postgres>=0.0.19",
     "langchain-text-splitters>=1.0.0",
+    "langgraph>=0.3.0",
     "pipecat-ai[webrtc,deepgram,openai,cartesia,silero,anthropic,google]>=1.17.0",
     "psycopg[binary]>=3.2.0",
     "pypdf>=5.0.0",

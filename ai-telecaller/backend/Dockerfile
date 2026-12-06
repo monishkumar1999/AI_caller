@@ -6,6 +6,9 @@ COPY pyproject.toml ./
 RUN uv sync --no-install-project --no-dev
 
 COPY ingest.py server.py ./
+COPY agents ./agents
+COPY graph ./graph
+COPY services ./services
 
 EXPOSE 8000
 
