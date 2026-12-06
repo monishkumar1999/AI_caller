@@ -2,7 +2,7 @@ import { DragEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { Lottie } from "lottie-react";
 import { JarvisHud } from "./JarvisHud";
 import { AdminReportModal, AppointmentRecord } from "./components/AdminReportModal";
-import { CallModal } from "./components/CallModal";
+import { CallCenterPage } from "./components/CallCenterPage";
 import {
   AdminReportCard,
   AppointmentSavedCard,
@@ -194,11 +194,14 @@ export default function App() {
   const [ttsAnalyser, setTtsAnalyser] = useState<AnalyserNode | null>(null);
   const [jarvisMode, setJarvisMode] = useState(false);
   const [adminReportOpen, setAdminReportOpen] = useState(false);
-  const [callModalOpen, setCallModalOpen] = useState(false);
+  const [activePage, setActivePage] = useState<"chat" | "calls">("chat");
+  const [kbModalOpen, setKbModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [heroInput, setHeroInput] = useState("");
   const [appointmentCount, setAppointmentCount] = useState(0);
   const [contextMode, setContextMode] = useState<"low" | "high">("low");
   const [theme, setTheme] = useState<"dark" | "light">(() => {
-    return localStorage.getItem("ui-theme") === "light" ? "light" : "dark";
+    return localStorage.getItem("ui-theme") === "dark" ? "dark" : "light";
   });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -310,6 +313,17 @@ export default function App() {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, sending]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        startNewChat();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -877,339 +891,260 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="glass-card anim-card" style={styles.brandCard}>
-          <div style={{ width: 40, height: 40, flexShrink: 0 }}>
-            <Lottie src={aiOrbAnimation} autoplay loop style={{ width: "100%", height: "100%" }} />
-          </div>
-          <div style={{ flex: 1 }}>
-            <div style={styles.brandTitle}>AI Knowledge Studio</div>
-            <div style={styles.brandSub}>RAG · Voice · History</div>
-          </div>
-          <button
-            type="button"
-            onClick={startNewChat}
-            className="btn btn-primary"
-            style={{ padding: "7px 11px", fontSize: 12 }}
-          >
-            + New
-          </button>
-        </div>
-
-        <div
-          className="glass-card anim-card"
-          style={{ animationDelay: "40ms", display: "flex", flexDirection: "column", flex: 1, minHeight: 220 }}
-        >
-          <div style={styles.savedHeader}>
-            <div style={styles.sectionLabel}>Chat History</div>
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{conversations.length}</span>
-          </div>
-          <input
-            type="text"
-            value={historySearch}
-            onChange={(e) => setHistorySearch(e.target.value)}
-            placeholder="Search chats..."
-            className="field-control"
-            style={{ padding: "7px 10px", fontSize: 12.5, marginBottom: 10 }}
-          />
-          {groupedConversations.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--text-muted)", margin: "auto 0", textAlign: "center" }}>
-              {historySearch ? "No matching chats." : "No conversations yet. Start asking!"}
-            </div>
-          ) : (
-            <div style={styles.convList}>
-              {groupedConversations.map((group) => (
-                <div key={group.label} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <div style={styles.groupLabel}>{group.label}</div>
-                  {group.items.map((conv) => {
-                    const isActive = conv.id === conversationId;
-                    const isEditing = conv.id === editingConvId;
-                    return (
-                      <div
-                        key={conv.id}
-                        style={{
-                          ...styles.convItem,
-                          background: isActive ? "rgba(99, 102, 241, 0.14)" : "var(--bg-chip)",
-                          borderColor: isActive ? "var(--accent)" : "var(--border-subtle)",
-                        }}
-                      >
-                        {isEditing ? (
-                          <input
-                            type="text"
-                            autoFocus
-                            value={editingTitle}
-                            onChange={(e) => setEditingTitle(e.target.value)}
-                            onBlur={() => void commitRename(conv.id)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") void commitRename(conv.id);
-                              if (e.key === "Escape") setEditingConvId(null);
-                            }}
-                            className="field-control"
-                            style={{ padding: "4px 8px", fontSize: 12.5, flex: 1 }}
-                          />
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => void openConversation(conv.id)}
-                              style={styles.convBtn}
-                              title={conv.title}
-                            >
-                              <span style={styles.convTitle}>{conv.title}</span>
-                              <span style={styles.convMeta}>
-                                {conv.provider} · {conv.model.split("/").pop()}
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingConvId(conv.id);
-                                setEditingTitle(conv.title);
-                              }}
-                              style={styles.convAction}
-                              title="Rename"
-                            >
-                              ✎
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void removeConversation(conv.id)}
-                              style={styles.convAction}
-                              title="Delete"
-                            >
-                              ×
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <details className="glass-card anim-card" style={{ animationDelay: "80ms" }}>
-          <summary style={{ ...styles.sectionLabel, marginBottom: 0, cursor: "pointer" }}>
-            Knowledge Base (pgvector)
-          </summary>
-          <div style={{ marginTop: 10 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14, minHeight: 0, flex: 1 }}>
+          {/* Brand Header */}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "4px 6px" }}>
             <div
-              className={`dropzone${dragging ? " dragging" : ""}`}
-              onClick={() => fileInputRef.current?.click()}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
+              style={{
+                width: 36,
+                height: 36,
+                borderRadius: 11,
+                background: "linear-gradient(135deg, #4f46e5, #7c3aed)",
+                color: "#fff",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontWeight: 800,
+                fontSize: 17,
+                boxShadow: "0 6px 16px rgba(79, 70, 229, 0.28)",
               }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={handleDrop}
             >
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".txt,.pdf"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  setSelectedFile(e.target.files?.[0] ?? null);
-                  setUploadError(null);
-                }}
-              />
-              <div style={{ fontSize: 13, fontWeight: 500, color: "var(--text-primary)" }}>
-                {selectedFile ? selectedFile.name : "Drop .pdf or .txt here"}
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
-                {selectedFile
-                  ? `${(selectedFile.size / 1024).toFixed(1)} KB · Click to change`
-                  : "or click to browse local files"}
-              </div>
+              J
             </div>
+            <div>
+              <div style={{ fontSize: 16, fontWeight: 800, letterSpacing: "0.02em", color: "var(--text-primary)" }}>
+                JARVIS
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Your AI Assistant</div>
+            </div>
+          </div>
 
+          {/* Primary Navigation */}
+          <nav style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <button
               type="button"
-              onClick={handleUpload}
-              disabled={!selectedFile || uploading}
-              className="btn btn-primary"
-              style={{ width: "100%", marginTop: 10 }}
+              onClick={() => {
+                setActivePage("chat");
+                startNewChat();
+              }}
+              className={`j-nav-btn ${activePage === "chat" ? "active" : ""}`}
             >
-              {uploading ? (
-                <>
-                  <span className="spinner" />
-                  Indexing into pgvector...
-                </>
-              ) : (
-                "Upload & Index"
-              )}
-            </button>
-
-            {uploadResult && (
-              <div className="anim-msg" style={styles.successBox}>
-                Indexed <strong>{uploadResult.filename}</strong> ({uploadResult.chunks} chunks)
-              </div>
-            )}
-            {uploadError && (
-              <div className="anim-msg" style={styles.errorBox}>
-                {uploadError}
-              </div>
-            )}
-          </div>
-        </details>
-
-        <details className="glass-card anim-card" style={{ animationDelay: "120ms" }}>
-          <summary style={{ ...styles.sectionLabel, marginBottom: 0, cursor: "pointer" }}>
-            Model & Context ({contextMode.toUpperCase()})
-          </summary>
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Provider</span>
-              <select
-                value={selectedProvider}
-                onChange={(e) => handleProviderChange(e.target.value)}
-                disabled={sending}
-                className="field-control"
-              >
-                {providers.length === 0 ? (
-                  <option value="openrouter">OpenRouter</option>
-                ) : (
-                  providers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label} {p.configured ? "✓" : "(key missing)"}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
-
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Model ID</span>
-              <input
-                type="text"
-                list="model-suggestions"
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                disabled={sending}
-                className="field-control"
-                placeholder="Model name"
-              />
-              <datalist id="model-suggestions">
-                {currentProvider?.models.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-            </label>
-
-            <div style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Context Memory</span>
-              <div style={styles.segmentedWrap}>
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => setContextMode("low")}
-                  className={`btn ${contextMode === "low" ? "btn-primary" : "btn-ghost"}`}
-                  style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
-                >
-                  Low
-                </button>
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => setContextMode("high")}
-                  className={`btn ${contextMode === "high" ? "btn-primary" : "btn-ghost"}`}
-                  style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
-                >
-                  High
-                </button>
-              </div>
-              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {contextMode === "low"
-                  ? "Fast: 4 msgs · 3 RAG chunks · 1536 tokens"
-                  : "Deep: 16 msgs · 10 RAG chunks · 4096 tokens"}
+              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span>💬</span>
+                <span>New Chat</span>
               </span>
+              <span className="j-kbd">Ctrl + N</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePage("calls")}
+              className={`j-nav-btn ${activePage === "calls" ? "active" : ""}`}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span>📞</span>
+                <span>Voice &amp; Call</span>
+              </span>
+            </button>
+            <button type="button" onClick={() => setKbModalOpen(true)} className="j-nav-btn">
+              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span>📖</span>
+                <span>Knowledge Base</span>
+              </span>
+            </button>
+            <button type="button" onClick={() => setAdminReportOpen(true)} className="j-nav-btn">
+              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span>📊</span>
+                <span>Admin Reports</span>
+              </span>
+              {appointmentCount > 0 && <span className="j-kbd">{appointmentCount}</span>}
+            </button>
+            <button type="button" onClick={() => setSettingsModalOpen(true)} className="j-nav-btn">
+              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span>⚙</span>
+                <span>Settings</span>
+              </span>
+            </button>
+          </nav>
+
+          {/* Recent Chats */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1, minHeight: 110, overflow: "hidden", marginTop: 4 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "0 6px" }}>
+              <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--text-muted)" }}>
+                Recent Chats
+              </span>
+              <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{conversations.length}</span>
             </div>
-
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Agent Mode</span>
-              <select
-                value={selectedAgent}
-                onChange={(e) => setSelectedAgent(e.target.value)}
-                disabled={sending}
-                className="field-control"
-              >
-                {agents.length === 0 ? (
-                  <option value="auto">Auto (Multi-Agent Router)</option>
-                ) : (
-                  agents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.label}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
-
-            <label style={styles.fieldGroup}>
-              <span style={styles.fieldLabel}>Voice (Indian / Tamil / Open-Source)</span>
-              <select
-                value={selectedVoice}
-                onChange={(e) => setSelectedVoice(e.target.value)}
-                className="field-control"
-              >
-                {voices.length === 0 ? (
-                  <option value="en-IN-NeerjaNeural">Indian English · Neerja (Female)</option>
-                ) : (
-                  voices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
+            <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 3 }}>
+              {groupedConversations.flatMap((g) => g.items).slice(0, 12).map((conv) => {
+                const isActive = conv.id === conversationId;
+                return (
+                  <div
+                    key={conv.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 4,
+                      padding: "6px 8px",
+                      borderRadius: 9,
+                      background: isActive ? "rgba(99, 102, 241, 0.1)" : "transparent",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void openConversation(conv.id)}
+                      style={{
+                        background: "transparent",
+                        border: "none",
+                        color: isActive ? "var(--accent)" : "var(--text-secondary)",
+                        fontSize: 12,
+                        textAlign: "left",
+                        cursor: "pointer",
+                        flex: 1,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {conv.title}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void removeConversation(conv.id)}
+                      title="Delete"
+                      style={styles.convAction}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </details>
+        </div>
+
+        {/* Bottom Stack Card & Profile */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="j-promo-card">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 12.5 }}>
+              <span>👑</span>
+              <span>Powered by</span>
+            </div>
+            <div style={{ fontWeight: 800, fontSize: 13.5, marginTop: 2 }}>LangGraph + RAG</div>
+            <div style={{ fontSize: 11, opacity: 0.8, marginTop: 3 }}>Smarter, Faster, Accurate.</div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "8px 8px 2px",
+              borderTop: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+              <div
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: "50%",
+                  background: "linear-gradient(135deg, #4f46e5, #6366f1)",
+                  color: "#fff",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontWeight: 700,
+                  fontSize: 13,
+                }}
+              >
+                M
+              </div>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-primary)" }}>
+                 LogeahWari
+                </div>
+                <div style={{ fontSize: 10.5, color: "#10b981", fontWeight: 600 }}>● Pro User</div>
+              </div>
+            </div>
+          </div>
+        </div>
       </aside>
 
-      <section className="chat-workspace">
+      {activePage === "calls" ? (
+        <CallCenterPage
+          provider={selectedProvider}
+          model={selectedModel}
+          contextMode={contextMode}
+          voice={selectedVoice}
+          onBack={() => setActivePage("chat")}
+        />
+      ) : (
+        <section className="chat-workspace">
         <header style={styles.topBar}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <div style={styles.modelPill}>
-              <span style={styles.liveDot} />
-              <span style={{ fontWeight: 700, color: "var(--text-primary)", fontSize: 12.5 }}>
-                LangGraph Studio
-              </span>
-              <span style={{ color: "var(--text-muted)" }}>·</span>
-              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                {currentProvider?.label ?? selectedProvider}
-              </span>
-              <span style={{ color: "var(--text-muted)" }}>/</span>
-              <span style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>{selectedModel}</span>
-            </div>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+              borderRadius: 999,
+              padding: "5px 14px",
+              boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+              flexWrap: "wrap",
+            }}
+          >
+            <span style={{ fontSize: 12, color: "var(--text-muted)", fontWeight: 600 }}>Model:</span>
+            <select
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              disabled={sending}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--text-primary)",
+                fontWeight: 600,
+                fontSize: 12.5,
+                outline: "none",
+                cursor: "pointer",
+              }}
+            >
+              {(currentProvider?.models ?? [selectedModel]).map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <span style={{ color: "var(--border-subtle)" }}>|</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)", fontWeight: 600 }}>Provider:</span>
+            <select
+              value={selectedProvider}
+              onChange={(e) => handleProviderChange(e.target.value)}
+              disabled={sending}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--text-primary)",
+                fontWeight: 600,
+                fontSize: 12.5,
+                outline: "none",
+                cursor: "pointer",
+              }}
+            >
+              {providers.length === 0 ? (
+                <option value="openrouter">OpenRouter</option>
+              ) : (
+                providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))
+              )}
+            </select>
           </div>
 
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <button
-              type="button"
-              onClick={() => setCallModalOpen(true)}
-              className="btn btn-primary"
-              style={{ padding: "7px 12px", fontSize: 12.5 }}
-            >
-              📞 Real Call
-            </button>
-            <button
-              type="button"
-              onClick={() => setAdminReportOpen(true)}
-              className="btn btn-ghost"
-              style={{ padding: "7px 12px", fontSize: 12.5 }}
-            >
-              📋 Admin Report{appointmentCount > 0 ? ` (${appointmentCount})` : ""}
-            </button>
-            <button
-              type="button"
-              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-              className="btn btn-ghost"
-              style={{ padding: "7px 12px", fontSize: 12.5 }}
-            >
-              {theme === "dark" ? "☀ Light" : "🌙 Dark"}
-            </button>
             <button
               type="button"
               onClick={() => {
@@ -1223,48 +1158,191 @@ export default function App() {
                 });
               }}
               className={`btn ${autoSpeak ? "btn-speaker-on" : "btn-ghost"}`}
-              style={{ padding: "7px 12px", fontSize: 12.5 }}
+              style={{ padding: "7px 11px", fontSize: 12.5, borderRadius: 999 }}
+              title="Toggle Auto-Speak"
             >
-              {autoSpeak ? "🔊 Speaker: ON" : "🔇 Speaker: OFF"}
+              {autoSpeak ? "🔊" : "🔇"}
             </button>
-            {messages.length > 0 && (
-              <button
-                type="button"
-                onClick={startNewChat}
-                className="btn btn-ghost"
-                style={{ padding: "7px 12px", fontSize: 12.5 }}
-              >
-                New Chat
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              className="btn btn-ghost"
+              style={{ padding: "7px 11px", fontSize: 13, borderRadius: 999 }}
+              title="Toggle Light/Dark Theme"
+            >
+              {theme === "dark" ? "☀" : "🌙"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePage("calls")}
+              className="btn btn-primary"
+              style={{
+                padding: "8px 16px",
+                fontSize: 13,
+                borderRadius: 999,
+                background: "linear-gradient(135deg, #3b5bfd, #4f46e5)",
+              }}
+            >
+              📞 Real Call
+            </button>
           </div>
         </header>
 
         <div className="messages-scroll">
           {messages.length === 0 ? (
-            <div className="anim-card" style={styles.emptyState}>
-              <div style={{ width: 88, height: 88 }}>
-                <Lottie src={aiOrbAnimation} autoplay loop style={{ width: "100%", height: "100%" }} />
-              </div>
-              <h2 style={{ margin: "12px 0 6px", fontSize: 20, fontWeight: 600 }}>
-                Ask anything from your knowledge base
-              </h2>
-              <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: 14, maxWidth: 420 }}>
-                Upload a PDF or text file in the sidebar, then type a question or click Speak.
-              </p>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 18, maxWidth: 520 }}>
-                {STARTER_PROMPTS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    className="chip-btn"
-                    style={{ width: "auto" }}
-                    disabled={sending}
-                    onClick={() => void sendMessage(prompt)}
+            <div className="j-hero-wrap anim-card">
+              <div className="j-hero-grid">
+                <div>
+                  <div style={{ fontSize: 22, fontWeight: 500, color: "var(--text-primary)" }}>
+                    Welcome to
+                  </div>
+                  <h1 style={{ margin: "4px 0 10px", fontSize: 38, lineHeight: 1.15, fontWeight: 800 }}>
+                    <span style={{ color: "var(--text-primary)" }}>JARVIS </span>
+                    <span
+                      style={{
+                        background: "linear-gradient(90deg, #6366f1, #818cf8)",
+                        WebkitBackgroundClip: "text",
+                        WebkitTextFillColor: "transparent",
+                      }}
+                    >
+                      AI Knowledge Studio
+                    </span>
+                  </h1>
+                  <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: 15 }}>
+                    Ask anything, get instant and accurate answers
+                  </p>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!heroInput.trim() || sending) return;
+                      const q = heroInput;
+                      setHeroInput("");
+                      void sendMessage(q);
+                    }}
+                    className="j-hero-search"
                   >
-                    {prompt}
-                  </button>
-                ))}
+                    <span style={{ fontSize: 16, color: "var(--accent)" }}>✦</span>
+                    <input
+                      type="text"
+                      value={heroInput}
+                      onChange={(e) => setHeroInput(e.target.value)}
+                      placeholder="Start typing your question..."
+                      style={{
+                        flex: 1,
+                        border: "none",
+                        background: "transparent",
+                        outline: "none",
+                        color: "var(--text-primary)",
+                        fontSize: 14,
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={!heroInput.trim() || sending}
+                      style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: "50%",
+                        border: "none",
+                        background: "linear-gradient(135deg, #3b5bfd, #4f46e5)",
+                        color: "#fff",
+                        fontSize: 16,
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      →
+                    </button>
+                  </form>
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "center" }}>
+                  <img
+                    src="/jarvis-mascot.jpg"
+                    alt="JARVIS AI Assistant"
+                    style={{
+                      width: 265,
+                      height: 210,
+                      objectFit: "cover",
+                      borderRadius: 24,
+                      boxShadow: "0 18px 40px rgba(79, 70, 229, 0.16)",
+                      border: "1px solid rgba(129, 140, 248, 0.25)",
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="j-action-grid">
+                <button
+                  type="button"
+                  onClick={() => void sendMessage(STARTER_PROMPTS[0])}
+                  className="j-action-card"
+                >
+                  <div className="j-icon-box" style={{ background: "linear-gradient(135deg, #2563eb, #3b82f6)" }}>
+                    💬
+                  </div>
+                  <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: "var(--text-primary)" }}>Start a Chat</div>
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Ask anything</div>
+                    </div>
+                    <span style={{ color: "var(--text-muted)" }}>→</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActivePage("calls")}
+                  className="j-action-card"
+                >
+                  <div className="j-icon-box" style={{ background: "linear-gradient(135deg, #10b981, #22c55e)" }}>
+                    📞
+                  </div>
+                  <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: "var(--text-primary)" }}>Make a Call</div>
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Talk with AI</div>
+                    </div>
+                    <span style={{ color: "var(--text-muted)" }}>→</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAdminReportOpen(true)}
+                  className="j-action-card"
+                >
+                  <div className="j-icon-box" style={{ background: "linear-gradient(135deg, #f59e0b, #f97316)" }}>
+                    📊
+                  </div>
+                  <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: "var(--text-primary)" }}>View Reports</div>
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Check analytics</div>
+                    </div>
+                    <span style={{ color: "var(--text-muted)" }}>→</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setKbModalOpen(true)}
+                  className="j-action-card"
+                >
+                  <div className="j-icon-box" style={{ background: "linear-gradient(135deg, #7c3aed, #8b5cf6)" }}>
+                    📖
+                  </div>
+                  <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: "var(--text-primary)" }}>Explore Knowledge</div>
+                      <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Browse resources</div>
+                    </div>
+                    <span style={{ color: "var(--text-muted)" }}>→</span>
+                  </div>
+                </button>
               </div>
             </div>
           ) : (
@@ -1410,9 +1488,21 @@ export default function App() {
           <div ref={messagesEndRef} />
         </div>
 
-        <div style={styles.composerWrap}>
+        <div style={{ padding: "12px 24px 18px" }}>
           {chatError && <div style={{ ...styles.errorBox, marginBottom: 10, marginTop: 0 }}>{chatError}</div>}
-          <form onSubmit={handleSend} style={styles.composerForm}>
+          <form
+            onSubmit={handleSend}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+              borderRadius: 999,
+              padding: "6px 6px 6px 8px",
+              boxShadow: "0 10px 28px rgba(15, 23, 42, 0.06)",
+            }}
+          >
             <button
               type="button"
               onClick={() => {
@@ -1423,22 +1513,23 @@ export default function App() {
                 }
               }}
               disabled={sending || transcribing}
-              className={`btn ${recording ? "btn-recording" : "btn-ghost"}`}
-              style={{ whiteSpace: "nowrap" }}
+              title="3D Voice Speak Mode"
+              style={{
+                width: 38,
+                height: 38,
+                borderRadius: "50%",
+                border: "none",
+                background: recording ? "rgba(239, 68, 68, 0.16)" : "rgba(99, 102, 241, 0.14)",
+                color: recording ? "#ef4444" : "var(--accent)",
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 16,
+                flexShrink: 0,
+              }}
             >
-              {recording ? (
-                <>
-                  <Lottie src={voiceWaveAnimation} autoplay loop style={{ width: 26, height: 16 }} />
-                  Stop
-                </>
-              ) : transcribing ? (
-                <>
-                  <span className="spinner" />
-                  Transcribing...
-                </>
-              ) : (
-                "🎙 Speak"
-              )}
+              {recording ? "■" : transcribing ? "…" : "🎙"}
             </button>
             <input
               type="text"
@@ -1447,32 +1538,181 @@ export default function App() {
               disabled={sending || recording || transcribing}
               placeholder="Ask a question about your documents..."
               className="field-control"
-              style={{ flex: 1, background: "transparent", border: "none", fontSize: 14 }}
+              style={{ flex: 1, background: "transparent", border: "none", fontSize: 14, padding: "6px 4px" }}
             />
+            <button
+              type="button"
+              onClick={() => setKbModalOpen(true)}
+              title="Upload Knowledge Base PDF"
+              style={{
+                background: "transparent",
+                border: "none",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                fontSize: 17,
+                padding: "4px 6px",
+              }}
+            >
+              📎
+            </button>
             <button
               type="submit"
               disabled={!input.trim() || sending || recording || transcribing}
               className="btn btn-primary"
+              style={{
+                borderRadius: 999,
+                padding: "9px 18px",
+                background: "linear-gradient(135deg, #3b5bfd, #4f46e5)",
+              }}
             >
-              Send ↑
+              Send ✈
             </button>
           </form>
         </div>
-      </section>
+        </section>
+      )}
+
+      {kbModalOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            background: "rgba(2, 6, 23, 0.55)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+          onClick={() => setKbModalOpen(false)}
+        >
+          <div className="glass-card" style={{ width: "100%", maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>📖 Knowledge Base (pgvector)</h3>
+              <button type="button" onClick={() => setKbModalOpen(false)} className="btn btn-ghost" style={{ padding: "5px 10px", fontSize: 12 }}>
+                Close
+              </button>
+            </div>
+            <div
+              className={`dropzone${dragging ? " dragging" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.pdf"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0];
+                  if (chosen) {
+                    setSelectedFile(chosen);
+                    setUploadError(null);
+                  }
+                }}
+              />
+              {selectedFile ? (
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{selectedFile.name}</div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
+                    {(selectedFile.size / 1024).toFixed(1)} KB · Click to change
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <div style={{ fontWeight: 500, fontSize: 13 }}>Drop .txt or .pdf here</div>
+                  <div style={{ color: "var(--text-muted)", fontSize: 12, marginTop: 4 }}>or click to browse</div>
+                </div>
+              )}
+            </div>
+            <button type="button" onClick={handleUpload} disabled={!selectedFile || uploading} className="btn btn-primary" style={{ width: "100%", marginTop: 12 }}>
+              {uploading ? "Indexing..." : "Upload & Index"}
+            </button>
+            {uploadResult && (
+              <div style={styles.successBox}>
+                Indexed <strong>{uploadResult.filename}</strong> ({uploadResult.chunks} chunks)
+              </div>
+            )}
+            {uploadError && <div style={styles.errorBox}>{uploadError}</div>}
+          </div>
+        </div>
+      )}
+
+      {settingsModalOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            background: "rgba(2, 6, 23, 0.55)",
+            backdropFilter: "blur(6px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+          onClick={() => setSettingsModalOpen(false)}
+        >
+          <div className="glass-card" style={{ width: "100%", maxWidth: 440, display: "flex", flexDirection: "column", gap: 12 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>⚙ Studio Settings</h3>
+              <button type="button" onClick={() => setSettingsModalOpen(false)} className="btn btn-ghost" style={{ padding: "5px 10px", fontSize: 12 }}>
+                Done
+              </button>
+            </div>
+            <div style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Context Memory</span>
+              <div className="segmented">
+                <button type="button" className={`seg-btn${contextMode === "low" ? " active" : ""}`} onClick={() => setContextMode("low")}>
+                  Low (Fast)
+                </button>
+                <button type="button" className={`seg-btn${contextMode === "high" ? " active" : ""}`} onClick={() => setContextMode("high")}>
+                  High (Deep)
+                </button>
+              </div>
+            </div>
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Agent Mode</span>
+              <select value={selectedAgent} onChange={(e) => setSelectedAgent(e.target.value)} disabled={sending} className="field-control">
+                {agents.length === 0 ? (
+                  <option value="auto">Auto (Multi-Agent Router)</option>
+                ) : (
+                  agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <label style={styles.fieldGroup}>
+              <span style={styles.fieldLabel}>Voice (Indian / Tamil / Open-Source)</span>
+              <select value={selectedVoice} onChange={(e) => setSelectedVoice(e.target.value)} className="field-control">
+                {voices.length === 0 ? (
+                  <option value="en-IN-NeerjaNeural">Indian English · Neerja (Female)</option>
+                ) : (
+                  voices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
 
       <AdminReportModal
         open={adminReportOpen}
         onClose={() => setAdminReportOpen(false)}
         onCountChange={(total) => setAppointmentCount(total)}
-      />
-
-      <CallModal
-        open={callModalOpen}
-        onClose={() => setCallModalOpen(false)}
-        provider={selectedProvider}
-        model={selectedModel}
-        contextMode={contextMode}
-        voice={selectedVoice}
       />
 
       {jarvisMode && (

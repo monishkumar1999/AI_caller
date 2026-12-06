@@ -20,6 +20,7 @@ class ProviderSpec:
     models: tuple[str, ...]
     base_url: str | None = None
     base_url_env: str | None = None
+    alt_env_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,20 @@ LLM_PROVIDERS: dict[str, ProviderSpec] = {
         ),
         base_url="https://openrouter.ai/api/v1",
     ),
+    "nvidia": ProviderSpec(
+        label="NVIDIA NIM",
+        kind="openai_compat",
+        env_key="NVIDIA_API_KEY",
+        alt_env_key="NVIDA_API_KEY",
+        default_model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        models=(
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "nvidia/nemotron-3.5-bolt-e4b",
+        ),
+        base_url="https://integrate.api.nvidia.com/v1",
+    ),
     "ollama": ProviderSpec(
         label="Ollama (Local)",
         kind="openai_compat",
@@ -102,12 +117,21 @@ def resolve_llm_config(provider_arg: str | None = None, model_arg: str | None = 
     return provider, model
 
 
+def _get_provider_key(spec: ProviderSpec) -> str:
+    if not spec.env_key:
+        return ""
+    api_key = os.getenv(spec.env_key, "").strip()
+    if not api_key and spec.alt_env_key:
+        api_key = os.getenv(spec.alt_env_key, "").strip()
+    return api_key
+
+
 def validate_provider_key(provider: str) -> str:
     """Return the API key for a provider or raise ValueError if missing."""
     spec = LLM_PROVIDERS[provider]
     if not spec.env_key:
         return ""
-    api_key = os.getenv(spec.env_key, "").strip()
+    api_key = _get_provider_key(spec)
     if not api_key:
         raise ValueError(f"{spec.env_key} is not set for provider '{provider}'.")
     return api_key
@@ -141,7 +165,7 @@ def get_models_summary() -> dict[str, Any]:
                 "label": spec.label,
                 "default_model": spec.default_model,
                 "models": list(spec.models),
-                "configured": True if spec.env_key is None else bool(os.getenv(spec.env_key, "").strip()),
+                "configured": True if spec.env_key is None else bool(_get_provider_key(spec)),
             }
             for pid, spec in LLM_PROVIDERS.items()
         ],
