@@ -16,6 +16,8 @@ class TelecallerState(TypedDict, total=False):
     conversation_id: str
     user_message: str
     history: list[dict[str, str]]
+    phone_instructions: str
+    phone_tamil: bool
     provider: str
     model: str
     api_key: str
@@ -24,7 +26,11 @@ class TelecallerState(TypedDict, total=False):
     top_k: int | None
     max_tokens: int | None
 
+    # Runtime configuration (always available, independent of RAG)
+    runtime_config: dict[str, str]
+
     # Routing metadata
+    intent: str
     selected_agent: str
     agent_label: str
     use_rag: bool

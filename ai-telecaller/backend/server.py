@@ -2,11 +2,13 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import os
 import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,7 +22,7 @@ from pydantic import BaseModel, Field
 from agents import AGENTS, route_to_agent
 from graph.state import TelecallerState
 from graph.workflow import telecaller_graph
-from services import appointment_store, call_service, chat_store
+from services import appointment_store, call_service, call_stream, chat_store, indic_tamil, koyal, plivo_usage, plivo_voice_service, telephony
 from services.llm_service import (
     CONTEXT_PRESETS,
     get_models_summary,
@@ -28,10 +30,12 @@ from services.llm_service import (
     validate_provider_key,
 )
 from services.mail_service import send_email_smtp
-from services.rag_service import COLLECTION_NAME, get_embeddings, ingest_file
-from services.voice_service import VOICE_OPTIONS, synthesize_speech, transcribe_audio
+from services.rag_service import COLLECTION_NAME, clear_knowledge_base, get_embeddings, get_knowledge_stats, ingest_file
+from services.voice_service import STT_OPTIONS, VOICE_OPTIONS, default_stt_provider, synthesize_speech, transcribe_audio
 
 load_dotenv(override=True)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 ALLOWED_EXTENSIONS = {".txt", ".pdf"}
 
@@ -89,6 +93,7 @@ class OutboundCallRequest(BaseModel):
     model: str | None = None
     context_mode: Literal["low", "high"] = "low"
     voice: str | None = None
+    stt_provider: str | None = None
 
 
 def sse_event(payload: dict[str, Any]) -> str:
@@ -102,9 +107,21 @@ async def lifespan(_app: FastAPI):
     await chat_store.ensure_chat_tables()
     await appointment_store.ensure_appointment_table()
     await call_service.ensure_phone_calls_table()
-    # Pre-warm embeddings model in background so first phone call turn stays well under Twilio's 15s timeout
+    if os.getenv("CALL_TAMIL_STT_PROVIDER", "").strip().lower() == "indicconformer":
+        await asyncio.to_thread(indic_tamil.load)
+        logger.info("Tamil phone recognition ready: IndicConformer (local CPU)")
+    # Pre-warm embeddings model in background to reduce first-turn latency
     asyncio.create_task(asyncio.to_thread(get_embeddings))
-    yield
+    carrier, _ = telephony.configuration()
+    warmup = None
+    if carrier and os.getenv("PLIVO_STT", "false").strip().lower() != "true":
+        warmup = asyncio.create_task(call_service.warm_greetings())
+    try:
+        yield
+    finally:
+        if warmup:
+            warmup.cancel()
+            await asyncio.gather(warmup, return_exceptions=True)
 
 
 app = FastAPI(title="AI Knowledge Studio API", lifespan=lifespan)
@@ -154,9 +171,27 @@ async def list_models():
 
 @app.get("/api/voices")
 async def list_voices():
-    """Return available TTS voices (Indian English, Tamil, and Piper open-source)."""
-    default_voice = os.getenv("TTS_VOICE", "en-IN-NeerjaNeural").strip() or "en-IN-NeerjaNeural"
-    return {"default_voice": default_voice, "voices": VOICE_OPTIONS}
+    """Return the configured voice and available Koyal, Edge and Piper options."""
+    default_voice = os.getenv("TTS_VOICE", "ta-IN-PallaviNeural").strip() or "ta-IN-PallaviNeural"
+    return {
+        "default_voice": default_voice,
+        "voices": VOICE_OPTIONS,
+        "default_stt": default_stt_provider(),
+        "stt_options": STT_OPTIONS,
+    }
+
+
+@app.get("/api/knowledge")
+async def knowledge_status():
+    """Return current pgvector knowledge base chunk count and sources."""
+    return await get_knowledge_stats()
+
+
+@app.delete("/api/knowledge")
+async def delete_knowledge_base():
+    """Delete all indexed RAG chunks from pgvector."""
+    deleted = await clear_knowledge_base()
+    return {"status": "deleted", "deleted_chunks": deleted}
 
 
 @app.post("/api/upload")
@@ -542,29 +577,49 @@ async def speech_to_text(audio: UploadFile = File(...)):
 
 @app.post("/api/tts")
 async def text_to_speech(request: TTSRequest):
-    """Synthesize spoken audio using edge-tts (Indian/Tamil) or local Piper TTS."""
+    """Return browser audio for the selected speech provider."""
     clean_text = request.text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Text cannot be empty.")
     try:
         audio_bytes, media_type = await synthesize_speech(clean_text, request.voice)
         return Response(content=audio_bytes, media_type=media_type)
+    except koyal.KoyalError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS failed: {exc}") from exc
 
 
+@app.get("/api/plivo/usage")
+async def plivo_usage_report(start: date, end: date, request: Request, response: Response):
+    """Inclusive calendar days in Plivo's UTC reporting window."""
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403, "Open this report in the Call Center.")
+    if end < start or (end - start).days >= 92 or end > datetime.now(timezone.utc).date():
+        raise HTTPException(400, "Choose 1 to 92 days ending no later than today (UTC).")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        async with asyncio.timeout(25):
+            return await plivo_usage.report(start, end)
+    except plivo_usage.UsageError as exc:
+        raise HTTPException(502, str(exc)) from None
+    except TimeoutError:
+        raise HTTPException(504, "Plivo took too long. Retry with a shorter date range.") from None
+
+
 @app.get("/api/calls")
 async def list_calls():
-    """Return Twilio configuration status and recent outbound phone calls."""
+    """Return public settings and recent calls."""
+    _, config = telephony.configuration()
     return {
-        "twilio": call_service.get_twilio_status(),
+        "telephony": config,
         "calls": await call_service.list_phone_calls(),
     }
 
 
 @app.post("/api/calls/outbound")
 async def start_outbound_call(request: OutboundCallRequest):
-    """Initiate a real outbound phone call via Twilio Voice + Media Streams."""
+    """Initiate a real outbound phone call via the selected carrier."""
     try:
         call_row = await call_service.create_outbound_call(
             to_number=request.to_number,
@@ -574,55 +629,127 @@ async def start_outbound_call(request: OutboundCallRequest):
             model=request.model,
             context_mode=request.context_mode,
             voice=request.voice,
+            stt_provider=request.stt_provider,
         )
         return {"status": "initiated", "call": call_row}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Outbound call failed: {exc}") from exc
+        logger.error("Outbound call failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Call request failed. Check carrier logs before retrying.") from None
 
 
-@app.post("/api/calls/twiml")
-async def twilio_twiml(call_id: str = ""):
-    """Return TwiML XML using <Gather input='speech'> + <Play> for live phone AI."""
-    xml = await call_service.build_twiml_gather_response(call_id)
+async def _signed_callback(request: Request, provider: str):
+    carrier, _ = telephony.configuration()
+    if not carrier or carrier.name != provider:
+        raise HTTPException(404, "Inactive phone provider")
+    # Never trust Host or forwarded headers to build the URL used for verification.
+    path = request.url.path
+    if request.url.query:
+        path += "?" + request.url.query
+    try:
+        if request.headers.get("content-type", "").split(";")[0] == "application/json":
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
+            params = {k: str(v) for k, v in body.items()}
+        else:
+            form = await request.form()
+            if len(form.multi_items()) != len(form):
+                raise ValueError
+            params = {k: str(v) for k, v in form.items()}
+        valid = len(request.query_params.multi_items()) == len(request.query_params) and carrier.verify(
+            request.headers, path, params
+        )
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        logger.warning("Rejected invalid %s callback signature", provider)
+        raise HTTPException(403, "Invalid callback signature")
+    sid = params.get(carrier.call_key)
+    if not sid:
+        raise HTTPException(400, "Missing carrier call identifier")
+    return carrier, params, sid
+
+
+@app.post("/api/calls/plivo/answer")
+async def answer_call(request: Request, call_id: str = ""):
+    carrier, params, sid = await _signed_callback(request, "plivo")
+    is_inbound = False
+    record = None
+    if call_id:
+        record = await call_service.get_phone_call(call_id)
+        if not record or record["status"] in call_service.FINAL_STATUSES:
+            raise HTTPException(404, "Unknown or closed call")
+        await call_service.update_phone_call_status(call_id=call_id, call_sid=sid, status="in-progress")
+    else:
+        if params.get("Direction", "inbound").lower() != "inbound":
+            raise HTTPException(400, "Missing outbound call ID")
+        call_id = await call_service.register_inbound("plivo", sid, params.get("From", ""))
+        is_inbound = True
+    if plivo_voice_service.use_plivo_getinput(record if call_id else None):
+        xml = await plivo_voice_service.handle_plivo_answer(call_id, is_inbound)
+    else:
+        xml = carrier.stream_xml(call_id)
     return Response(content=xml, media_type="application/xml")
 
 
-@app.post("/api/calls/turn")
-async def twilio_speech_turn(request: Request, call_id: str = "", retry: int = 0):
-    """Handle caller speech recognized by Twilio <Gather> and reply with LangGraph + TTS."""
-    form = await request.form()
-    speech_result = str(form.get("SpeechResult") or "").strip()
-    xml = await call_service.handle_twilio_speech_turn(call_id, speech_result, retry=retry)
+@app.post("/api/calls/plivo/turn")
+async def plivo_speech_turn(request: Request, call_id: str, retry: int = 0):
+    _, params, sid = await _signed_callback(request, "plivo")
+    record = await call_service.get_phone_call(call_id)
+    if not record or (record["call_sid"] and record["call_sid"] != sid):
+        raise HTTPException(404, "Unknown call")
+    xml = await plivo_voice_service.handle_plivo_speech_turn(call_id, params, retry)
     return Response(content=xml, media_type="application/xml")
 
 
 @app.get("/api/calls/audio/{clip_id}.mp3")
 async def get_call_audio_clip(clip_id: str):
-    """Serve synthesized TTS audio clip for Twilio <Play>."""
-    audio_bytes = call_service.get_cached_audio(clip_id)
-    if not audio_bytes:
-        raise HTTPException(status_code=404, detail="Audio clip not found.")
-    return Response(content=audio_bytes, media_type="audio/mpeg")
+    """Serve cached TTS clips for Plivo <GetInput> <Play>."""
+    carrier, _ = telephony.configuration()
+    audio = call_service.get_cached_audio(clip_id) if carrier else None
+    if not audio:
+        raise HTTPException(404, "Audio clip not found")
+    return Response(content=audio, media_type="audio/wav" if audio.startswith(b"RIFF") else "audio/mpeg")
 
 
-@app.post("/api/calls/status")
-async def twilio_status_callback(request: Request, call_id: str = ""):
-    """Receive Twilio call lifecycle callbacks."""
-    form = await request.form()
-    call_status = str(form.get("CallStatus") or "").strip()
-    call_sid = str(form.get("CallSid") or "").strip()
-    if call_status:
-        await call_service.update_phone_call_status(
-            call_id=call_id or None,
-            call_sid=call_sid or None,
-            status=call_status,
-        )
+@app.post("/api/calls/plivo/status")
+async def call_status_callback(request: Request, call_id: str = ""):
+    carrier, params, sid = await _signed_callback(request, "plivo")
+    call_id = call_id or call_service.inbound_id("plivo", sid)
+    status = carrier.status(params)
+    if status in call_service.FINAL_STATUSES | call_service.ACTIVE_STATUSES:
+        await call_service.update_phone_call_status(call_id=call_id, call_sid=sid, status=status)
+        if status in call_service.FINAL_STATUSES:
+            raw_dur = params.get("Duration") or params.get("BillDuration") or ""
+            try:
+                dur = int(float(raw_dur)) if raw_dur else 0
+            except ValueError:
+                dur = 0
+            if dur > 0:
+                await call_service.add_call_usage(call_id, duration_seconds=dur)
+            if sid:
+                asyncio.create_task(call_service.sync_plivo_call_cdr(call_id, sid))
+            logger.info(
+                "Plivo call %s ended status=%s cause=%s",
+                call_id, status, params.get("HangupCauseName") or params.get("HangupCause") or "",
+            )
+            call_stream.end_stream(call_id)
+    else:
+        logger.warning("Unrecognized plivo status for %s", call_id)
     return {"status": "ok"}
 
 
-@app.websocket("/ws/call")
-async def call_media_websocket(websocket: WebSocket, call_id: str = ""):
-    """Bi-directional Twilio Media Stream WebSocket for real-time phone AI."""
-    await call_service.handle_twilio_media_stream(websocket, call_id=call_id or None)
+@app.websocket("/ws/call/{call_id}")
+async def call_media_websocket(websocket: WebSocket, call_id: str):
+    carrier, _ = telephony.configuration()
+    if not carrier or websocket.url.query or not carrier.verify(websocket.headers, websocket.url.path):
+        logger.warning("Rejected unsigned or invalid call stream")
+        await websocket.close(code=1008)
+        return
+    record = await call_service.get_phone_call(call_id)
+    if not record or not record["call_sid"]:
+        await websocket.close(code=1008)
+        return
+    await call_stream.handle_stream(websocket, carrier, record)

@@ -21,7 +21,7 @@ AGENT_SPEC = AgentSpec(
         "Write a short 1-sentence intro in plain text (no asterisks or backticks), and at the very end output exactly one line starting with EMAIL_DRAFT: followed by valid JSON with keys \"to\", \"subject\", and \"body\". "
         "Example:\n"
         "I have drafted the email for your approval.\n"
-        "EMAIL_DRAFT: {\"to\": \"ramkumar@micandmac.net\", \"subject\": \"Demo Request\", \"body\": \"Hello, I would like to schedule a demo.\"}"
+        "EMAIL_DRAFT: {\"to\": \"contact@example.com\", \"subject\": \"Demo Request\", \"body\": \"Hello, I would like to schedule a demo.\"}"
     ),
 )
 

@@ -13,7 +13,6 @@ import {
   KnowledgeActionsCard,
   UIBlock,
 } from "./components/GenerativeUI";
-import aiOrbAnimation from "./lottie/ai-orb.json";
 import thinkingDotsAnimation from "./lottie/thinking-dots.json";
 import voiceWaveAnimation from "./lottie/voice-wave.json";
 
@@ -61,8 +60,8 @@ interface ConversationSummary {
 }
 
 const STARTER_PROMPTS = [
-  "Summarize Mic & Mac's key products and services.",
-  "Draft an email to ramkumar@micandmac.net to book a demo.",
+  "Summarize the key products, services, and details from my Knowledge Base.",
+  "Draft a follow-up email using the contact email from the Knowledge Base.",
   "Book an appointment for me or show the admin report.",
 ];
 
@@ -167,21 +166,22 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [kbStats, setKbStats] = useState<{ chunks: number; sources: string[] } | null>(null);
+  const [deletingKb, setDeletingKb] = useState(false);
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
-  const [selectedProvider, setSelectedProvider] = useState("openrouter");
-  const [selectedModel, setSelectedModel] = useState("nvidia/nemotron-3.5-lightning:free");
+  const [selectedProvider, setSelectedProvider] = useState("groq");
+  const [selectedModel, setSelectedModel] = useState("openai/gpt-oss-120b");
   const [voices, setVoices] = useState<VoiceOption[]>([]);
-  const [selectedVoice, setSelectedVoice] = useState("en-IN-NeerjaNeural");
+  const [selectedVoice, setSelectedVoice] = useState("ta-IN-PallaviNeural");
+  const [sttOptions, setSttOptions] = useState<VoiceOption[]>([]);
+  const [selectedStt, setSelectedStt] = useState("sarvam");
   const [agents, setAgents] = useState<AgentOption[]>([]);
   const [selectedAgent, setSelectedAgent] = useState("auto");
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [historySearch, setHistorySearch] = useState("");
-  const [editingConvId, setEditingConvId] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState("");
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -260,6 +260,40 @@ export default function App() {
     }
   };
 
+  const loadKbStats = async () => {
+    try {
+      const res = await fetch("/api/knowledge");
+      if (res.ok) {
+        const data = await res.json();
+        setKbStats({ chunks: data.chunks ?? 0, sources: Array.isArray(data.sources) ? data.sources : [] });
+      }
+    } catch {
+      // ignore stats fetch failure
+    }
+  };
+
+  useEffect(() => {
+    if (kbModalOpen) {
+      void loadKbStats();
+    }
+  }, [kbModalOpen]);
+
+  const handleDeleteKnowledge = async () => {
+    if (deletingKb) return;
+    setDeletingKb(true);
+    setUploadError(null);
+    setUploadResult(null);
+    try {
+      const res = await fetch("/api/knowledge", { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed to delete knowledge base.");
+      await loadKbStats();
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Delete failed.");
+    } finally {
+      setDeletingKb(false);
+    }
+  };
+
   useEffect(() => {
     void loadConversations();
     void loadAppointmentCount();
@@ -269,6 +303,10 @@ export default function App() {
         if (Array.isArray(data.voices)) {
           setVoices(data.voices);
           if (data.default_voice) setSelectedVoice(data.default_voice);
+        }
+        if (Array.isArray(data.stt_options)) {
+          setSttOptions(data.stt_options);
+          if (data.default_stt) setSelectedStt(data.default_stt);
         }
       })
       .catch(() => {
@@ -375,6 +413,7 @@ export default function App() {
       }
 
       setUploadResult({ filename: data.filename, chunks: data.chunks });
+      void loadKbStats();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Upload failed";
       setUploadError(msg);
@@ -505,22 +544,6 @@ export default function App() {
       await loadConversations();
     } catch {
       // Ignore delete error
-    }
-  };
-
-  const commitRename = async (id: string) => {
-    const clean = editingTitle.trim();
-    setEditingConvId(null);
-    if (!clean) return;
-    try {
-      await fetch(`/api/conversations/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: clean }),
-      });
-      await loadConversations();
-    } catch {
-      // Ignore rename error
     }
   };
 
@@ -881,12 +904,7 @@ export default function App() {
   };
 
   const currentProvider = providers.find((p) => p.id === selectedProvider);
-  const filteredConversations = historySearch.trim()
-    ? conversations.filter((c) =>
-      c.title.toLowerCase().includes(historySearch.trim().toLowerCase())
-    )
-    : conversations;
-  const groupedConversations = groupConversationsByDate(filteredConversations);
+  const groupedConversations = groupConversationsByDate(conversations);
 
   return (
     <div className="app-shell">
@@ -1077,6 +1095,9 @@ export default function App() {
           model={selectedModel}
           contextMode={contextMode}
           voice={selectedVoice}
+          sttOptions={sttOptions}
+          sttProvider={selectedStt}
+          onSttChange={setSelectedStt}
           onBack={() => setActivePage("chat")}
         />
       ) : (
@@ -1429,7 +1450,7 @@ export default function App() {
                       <KnowledgeActionsCard
                         onEmailSummary={() =>
                           void sendMessage(
-                            `Draft an email to ramkumar@micandmac.net summarizing this:\n\n${msg.content.slice(0, 600)}`
+                            `Draft an email to the contact address from the knowledge base summarizing this:\n\n${msg.content.slice(0, 600)}`
                           )
                         }
                       />
@@ -1640,6 +1661,36 @@ export default function App() {
               </div>
             )}
             {uploadError && <div style={styles.errorBox}>{uploadError}</div>}
+            <div
+              style={{
+                marginTop: 14,
+                paddingTop: 12,
+                borderTop: "1px solid var(--border-subtle)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+              }}
+            >
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                <strong>{kbStats?.chunks ?? 0}</strong> chunks indexed
+                {kbStats?.sources?.length ? ` (${kbStats.sources.join(", ")})` : ""}
+              </div>
+              <button
+                type="button"
+                onClick={handleDeleteKnowledge}
+                disabled={deletingKb || !kbStats?.chunks}
+                className="btn btn-ghost"
+                style={{
+                  padding: "6px 12px",
+                  fontSize: 12,
+                  color: kbStats?.chunks ? "#dc2626" : "var(--text-muted)",
+                  borderColor: kbStats?.chunks ? "rgba(220,38,38,0.3)" : undefined,
+                }}
+              >
+                {deletingKb ? "Deleting..." : "🗑 Delete RAG"}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1695,7 +1746,7 @@ export default function App() {
               <span style={styles.fieldLabel}>Voice (Indian / Tamil / Open-Source)</span>
               <select value={selectedVoice} onChange={(e) => setSelectedVoice(e.target.value)} className="field-control">
                 {voices.length === 0 ? (
-                  <option value="en-IN-NeerjaNeural">Indian English · Neerja (Female)</option>
+                  <option value="ta-IN-PallaviNeural">Tamil · Pallavi (Female)</option>
                 ) : (
                   voices.map((v) => (
                     <option key={v.id} value={v.id}>
@@ -1747,42 +1798,6 @@ export default function App() {
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  brandCard: {
-    display: "flex",
-    alignItems: "center",
-    gap: 12,
-  },
-  brandIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 11,
-    background: "linear-gradient(135deg, #6366f1, #06b6d4)",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    fontSize: 18,
-    fontWeight: 700,
-    color: "#ffffff",
-    flexShrink: 0,
-  },
-  brandTitle: {
-    fontSize: 15,
-    fontWeight: 700,
-    color: "var(--text-primary)",
-  },
-  brandSub: {
-    fontSize: 11.5,
-    color: "var(--text-secondary)",
-    marginTop: 2,
-  },
-  sectionLabel: {
-    fontSize: 11,
-    fontWeight: 700,
-    textTransform: "uppercase",
-    letterSpacing: "0.06em",
-    color: "var(--text-secondary)",
-    marginBottom: 10,
-  },
   fieldGroup: {
     display: "flex",
     flexDirection: "column",
@@ -1791,66 +1806,6 @@ const styles: Record<string, React.CSSProperties> = {
   fieldLabel: {
     fontSize: 12,
     color: "var(--text-body)",
-  },
-  segmentedWrap: {
-    display: "flex",
-    gap: 6,
-  },
-  savedHeader: {
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 8,
-  },
-  convList: {
-    display: "flex",
-    flexDirection: "column",
-    gap: 10,
-    flex: 1,
-    overflowY: "auto",
-    paddingRight: 2,
-  },
-  groupLabel: {
-    fontSize: 10.5,
-    fontWeight: 700,
-    textTransform: "uppercase",
-    letterSpacing: "0.05em",
-    color: "var(--text-muted)",
-    paddingLeft: 4,
-  },
-  convItem: {
-    display: "flex",
-    alignItems: "center",
-    background: "var(--bg-chip)",
-    border: "1px solid var(--border-subtle)",
-    borderRadius: 10,
-    padding: "6px 8px",
-    gap: 4,
-  },
-  convBtn: {
-    flex: 1,
-    minWidth: 0,
-    background: "transparent",
-    border: "none",
-    textAlign: "left",
-    cursor: "pointer",
-    padding: 0,
-    display: "flex",
-    flexDirection: "column",
-    gap: 2,
-    fontFamily: "inherit",
-  },
-  convTitle: {
-    fontSize: 12.5,
-    fontWeight: 500,
-    color: "var(--text-primary)",
-    whiteSpace: "nowrap",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-  },
-  convMeta: {
-    fontSize: 10.5,
-    color: "var(--text-muted)",
   },
   convAction: {
     background: "transparent",
@@ -1869,43 +1824,6 @@ const styles: Record<string, React.CSSProperties> = {
     borderBottom: "1px solid var(--border-subtle)",
     gap: 12,
     flexWrap: "wrap",
-  },
-  modelPill: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 8,
-    background: "var(--bg-pill)",
-    border: "1px solid var(--border-subtle)",
-    borderRadius: 999,
-    padding: "6px 14px",
-    fontSize: 13,
-  },
-  liveDot: {
-    width: 8,
-    height: 8,
-    borderRadius: "50%",
-    background: "#22c55e",
-    boxShadow: "0 0 8px rgba(34, 197, 94, 0.75)",
-  },
-  emptyState: {
-    margin: "auto",
-    textAlign: "center",
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    padding: 24,
-  },
-  emptyIcon: {
-    width: 52,
-    height: 52,
-    borderRadius: 16,
-    background: "linear-gradient(135deg, rgba(99,102,241,0.2), rgba(6,182,212,0.16))",
-    border: "1px solid rgba(99, 102, 241, 0.35)",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    fontSize: 22,
-    color: "var(--accent)",
   },
   aiAvatar: {
     width: 30,
@@ -1955,24 +1873,6 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "2px 8px",
     marginBottom: 6,
   },
-  mailCard: {
-    marginTop: 12,
-    padding: 12,
-    borderRadius: 12,
-    background: "var(--bg-source)",
-    border: "1px solid var(--border-subtle)",
-    display: "flex",
-    flexDirection: "column",
-    gap: 8,
-  },
-  mailHeader: {
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center",
-    fontSize: 12.5,
-    fontWeight: 700,
-    color: "var(--text-primary)",
-  },
   miniBtn: {
     background: "var(--bg-mini-btn)",
     color: "var(--text-body)",
@@ -2007,20 +1907,6 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "8px 10px",
     borderRadius: 8,
     whiteSpace: "pre-wrap",
-  },
-  composerWrap: {
-    padding: "12px 20px 18px",
-    borderTop: "1px solid var(--border-subtle)",
-    background: "var(--bg-composer-bar)",
-  },
-  composerForm: {
-    display: "flex",
-    alignItems: "center",
-    gap: 10,
-    background: "var(--bg-composer)",
-    border: "1px solid var(--border-subtle)",
-    borderRadius: 14,
-    padding: "6px 8px",
   },
   successBox: {
     marginTop: 10,

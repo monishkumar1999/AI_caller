@@ -6,6 +6,8 @@ from agents.mail_agent import AGENT_SPEC as MAIL_SPEC
 from agents.rag_researcher import AGENT_SPEC as RAG_SPEC
 from agents.support_scheduler import AGENT_SPEC as SUPPORT_SPEC
 from graph.state import TelecallerState
+from services import spoken_tamil
+from services.intent_router import classify_intent
 
 AGENTS: dict[str, AgentSpec] = {
     RAG_SPEC.id: RAG_SPEC,
@@ -70,7 +72,12 @@ _GENERAL_HINTS = (
 )
 
 
-def route_to_agent(message: str, requested_agent: str | None = None) -> AgentSpec:
+def route_to_agent(
+    message: str,
+    requested_agent: str | None = None,
+    history: list[dict[str, str]] | None = None,
+    runtime_config: dict[str, str] | None = None,
+) -> AgentSpec:
     """Route a user message to the best specialist agent (or honor an explicit pin)."""
     if requested_agent and requested_agent != "auto":
         if requested_agent not in AGENTS:
@@ -79,33 +86,32 @@ def route_to_agent(message: str, requested_agent: str | None = None) -> AgentSpe
             )
         return AGENTS[requested_agent]
 
-    lowered = message.strip().lower()
-    cleaned = lowered.rstrip("!?., ")
-
-    if cleaned in _GREETING_ONLY:
-        return AGENTS["general_assistant"]
-
-    if any(kw in lowered for kw in _MAIL_KEYWORDS):
-        return AGENTS["mail_agent"]
-
-    if any(kw in lowered for kw in _BOOKING_KEYWORDS):
-        return AGENTS["support_scheduler"]
-
-    if any(hint in lowered for hint in _GENERAL_HINTS) and not any(
-        term in lowered for term in ("company", "mic", "mac", "service", "product", "price", "office")
-    ):
-        return AGENTS["general_assistant"]
-
-    return AGENTS["rag_researcher"]
+    decision = classify_intent(message, history=history, runtime_config=runtime_config)
+    return AGENTS[decision.target_agent]
 
 
 def route_agent_node(state: TelecallerState) -> dict[str, Any]:
     """Supervisor node that selects the target specialist agent and stores routing state."""
-    spec = route_to_agent(state["user_message"], state.get("requested_agent"))
+    requested = state.get("requested_agent")
+    history = state.get("history", [])
+    runtime_cfg = state.get("runtime_config")
+    decision = classify_intent(state["user_message"], history=history, runtime_config=runtime_cfg)
+
+    if requested and requested != "auto":
+        spec = route_to_agent(state["user_message"], requested, history=history, runtime_config=runtime_cfg)
+        use_rag = spec.use_rag
+    elif state.get("phone_tamil") and spoken_tamil.small_talk(state["user_message"]):
+        spec = GENERAL_SPEC
+        use_rag = False
+    else:
+        spec = AGENTS[decision.target_agent]
+        use_rag = decision.use_rag
+
     return {
+        "intent": decision.intent,
         "selected_agent": spec.id,
         "agent_label": spec.label,
-        "use_rag": spec.use_rag,
+        "use_rag": use_rag,
         "sources": [],
         "email_draft": None,
         "human_approval_required": False,
@@ -114,10 +120,12 @@ def route_agent_node(state: TelecallerState) -> dict[str, Any]:
     }
 
 
-def route_rag_edge(state: TelecallerState) -> Literal["retrieve_context", "general_assistant"]:
-    """Conditional edge: fetch pgvector context only for RAG-enabled specialists."""
+def route_rag_edge(state: TelecallerState) -> Literal["retrieve_context", "general_assistant", "support_scheduler"]:
+    """Conditional edge: fetch pgvector context only when intent requires RAG."""
     if state.get("use_rag"):
         return "retrieve_context"
+    if state.get("selected_agent") == "support_scheduler":
+        return "support_scheduler"
     return "general_assistant"
 
 

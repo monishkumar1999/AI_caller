@@ -1,9 +1,11 @@
 import os
 from pathlib import Path
+from typing import Any
 
+import psycopg
 from dotenv import load_dotenv
+from fastembed import TextEmbedding
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
-from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
 from langchain_core.embeddings import Embeddings
 from langchain_openai import OpenAIEmbeddings
 from langchain_postgres import PGVector
@@ -20,6 +22,19 @@ def _int_env(name: str, default: int, minimum: int = 0) -> int:
         return max(minimum, int(raw))
     except ValueError as exc:
         raise ValueError(f"{name} must be an integer, got '{raw}'.") from exc
+
+
+class _LocalFastEmbedEmbeddings(Embeddings):
+    """Direct fastembed TextEmbedding wrapper avoiding langchain_community version-string bug."""
+
+    def __init__(self, model_name: str):
+        self._model = TextEmbedding(model_name=model_name)
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [vec.tolist() for vec in self._model.embed(texts)]
+
+    def embed_query(self, text: str) -> list[float]:
+        return next(iter(self._model.embed([text]))).tolist()
 
 
 def get_embeddings() -> Embeddings:
@@ -40,7 +55,7 @@ def get_embeddings() -> Embeddings:
         )
 
     if provider in {"local", "fastembed", "auto"}:
-        return FastEmbedEmbeddings(
+        return _LocalFastEmbedEmbeddings(
             model_name=os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
         )
 
@@ -123,3 +138,55 @@ async def lookup_knowledge_base(query: str, k: int | None = None) -> list[str]:
     top_k = k if k is not None else get_rag_top_k()
     docs = await get_vector_store().asimilarity_search(query, k=top_k)
     return [doc.page_content for doc in docs]
+
+
+def _pg_conninfo() -> str:
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        raise RuntimeError("DATABASE_URL is not set in the environment or .env file.")
+    return url.replace("postgresql+psycopg://", "postgresql://", 1)
+
+
+async def get_knowledge_stats() -> dict[str, Any]:
+    """Return current chunk count and distinct source filenames in pgvector."""
+    try:
+        async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT COUNT(*),
+                           COALESCE(array_agg(DISTINCT e.cmetadata->>'source') FILTER (WHERE e.cmetadata->>'source' IS NOT NULL), '{}')
+                    FROM langchain_pg_embedding e
+                    JOIN langchain_pg_collection c ON c.uuid = e.collection_id
+                    WHERE c.name = %s;
+                    """,
+                    (COLLECTION_NAME,),
+                )
+                row = await cur.fetchone()
+        chunks = int(row[0]) if row else 0
+        raw_sources = list(row[1]) if row and row[1] else []
+        sources = sorted({Path(s).name for s in raw_sources if s})
+        return {"collection": COLLECTION_NAME, "chunks": chunks, "sources": sources}
+    except psycopg.errors.UndefinedTable:
+        return {"collection": COLLECTION_NAME, "chunks": 0, "sources": []}
+
+
+async def clear_knowledge_base() -> int:
+    """Delete all stored RAG chunks for the active collection."""
+    try:
+        async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    DELETE FROM langchain_pg_embedding e
+                    USING langchain_pg_collection c
+                    WHERE c.uuid = e.collection_id AND c.name = %s;
+                    """,
+                    (COLLECTION_NAME,),
+                )
+                deleted = cur.rowcount or 0
+            await conn.commit()
+    except psycopg.errors.UndefinedTable:
+        deleted = 0
+    reset_vector_store()
+    return deleted

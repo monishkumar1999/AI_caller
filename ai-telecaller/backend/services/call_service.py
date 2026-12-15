@@ -1,47 +1,32 @@
 import asyncio
-import base64
 import html
-import io
 import json
+import logging
 import os
+import re
 import uuid
-import wave
+from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import urlencode
 
-import av
-import httpx
-import numpy as np
 import psycopg
-from fastapi import WebSocket, WebSocketDisconnect
 
 from graph.state import TelecallerState
 from graph.workflow import telecaller_graph
-from services import chat_store
+from services import call_audio, call_cost_service, chat_store, koyal, plivo_usage, spoken_tamil, telephony
 from services.chat_store import _pg_conninfo
-from services.llm_service import CONTEXT_PRESETS, resolve_llm_config, validate_provider_key
-from services.voice_service import synthesize_speech, transcribe_audio
+from services.intent_router import classify_intent
+from services.llm_service import CONTEXT_PRESETS, LLM_PROVIDERS, resolve_llm_config, stream_chat_tokens, validate_provider_key
+from services.voice_service import synthesize_speech, voice_for_text
 
 
-def get_twilio_status() -> dict[str, Any]:
-    """Return Twilio outbound calling configuration readiness without exposing secrets."""
-    required = {
-        "TWILIO_ACCOUNT_SID": os.getenv("TWILIO_ACCOUNT_SID", "").strip(),
-        "TWILIO_AUTH_TOKEN": os.getenv("TWILIO_AUTH_TOKEN", "").strip(),
-        "TWILIO_FROM_NUMBER": os.getenv("TWILIO_FROM_NUMBER", "").strip(),
-        "PUBLIC_BASE_URL": os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/"),
-    }
-    missing = [key for key, val in required.items() if not val]
-    return {
-        "configured": len(missing) == 0,
-        "missing": missing,
-        "from_number": required["TWILIO_FROM_NUMBER"],
-        "public_base_url": required["PUBLIC_BASE_URL"],
-    }
+logger = logging.getLogger(__name__)
+FINAL_STATUSES = {"completed", "failed", "busy", "no-answer", "cancelled", "rejected"}
+ACTIVE_STATUSES = {"queued", "initiated", "ringing", "in-progress"}
 
 
 async def ensure_phone_calls_table() -> None:
-    """Create or migrate the phone_calls table for outbound call tracking."""
+    """Create or migrate the phone_calls table for phone call tracking."""
     async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -56,6 +41,12 @@ async def ensure_phone_calls_table() -> None:
                     model TEXT NOT NULL DEFAULT '',
                     context_mode TEXT NOT NULL DEFAULT 'low',
                     voice TEXT NOT NULL DEFAULT '',
+                    stt_provider TEXT NOT NULL DEFAULT '',
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    koyal_chars INTEGER NOT NULL DEFAULT 0,
+                    llm_tokens INTEGER NOT NULL DEFAULT 0,
+                    sarvam_seconds REAL NOT NULL DEFAULT 0,
+                    plivo_billed_inr REAL,
                     status TEXT NOT NULL DEFAULT 'queued',
                     transcript TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -65,6 +56,13 @@ async def ensure_phone_calls_table() -> None:
                 ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '';
                 ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS context_mode TEXT NOT NULL DEFAULT 'low';
                 ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS voice TEXT NOT NULL DEFAULT '';
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS stt_provider TEXT NOT NULL DEFAULT '';
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS duration_seconds INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS koyal_chars INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS llm_tokens INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS sarvam_seconds REAL NOT NULL DEFAULT 0;
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS plivo_billed_inr REAL;
+                ALTER TABLE phone_calls ADD COLUMN IF NOT EXISTS do_not_call BOOLEAN NOT NULL DEFAULT FALSE;
                 CREATE INDEX IF NOT EXISTS idx_phone_calls_created
                     ON phone_calls(created_at DESC);
                 """
@@ -73,36 +71,21 @@ async def ensure_phone_calls_table() -> None:
 
 
 async def list_phone_calls() -> list[dict[str, Any]]:
-    """List recent outbound phone calls ordered newest first."""
+    """List recent phone calls ordered newest first."""
     async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
                 SELECT id, call_sid, to_number, customer_name, purpose,
-                       provider, model, context_mode, voice, status, transcript, created_at
+                       provider, model, context_mode, voice, stt_provider, status, transcript, created_at,
+                       duration_seconds, koyal_chars, llm_tokens, sarvam_seconds, plivo_billed_inr
                 FROM phone_calls
                 ORDER BY created_at DESC
                 LIMIT 50;
                 """
             )
             rows = await cur.fetchall()
-    return [
-        {
-            "id": str(row[0]),
-            "call_sid": row[1] or "",
-            "to_number": row[2],
-            "customer_name": row[3],
-            "purpose": row[4],
-            "provider": row[5],
-            "model": row[6],
-            "context_mode": row[7] or "low",
-            "voice": row[8],
-            "status": row[9],
-            "transcript": row[10],
-            "created_at": row[11].isoformat(),
-        }
-        for row in rows
-    ]
+    return [_call_dict(row) for row in rows]
 
 
 def _is_valid_uuid(val: str | None) -> bool:
@@ -124,15 +107,23 @@ async def get_phone_call(call_id: str) -> dict[str, Any] | None:
             await cur.execute(
                 """
                 SELECT id, call_sid, to_number, customer_name, purpose,
-                       provider, model, context_mode, voice, status, transcript, created_at
+                       provider, model, context_mode, voice, stt_provider, status, transcript, created_at,
+                       duration_seconds, koyal_chars, llm_tokens, sarvam_seconds, plivo_billed_inr
                 FROM phone_calls
                 WHERE id = %s;
                 """,
                 (call_id,),
             )
             row = await cur.fetchone()
-    if not row:
-        return None
+    return _call_dict(row) if row else None
+
+
+def _call_dict(row) -> dict[str, Any]:
+    duration_seconds = int(row[13]) if len(row) > 13 and row[13] is not None else 0
+    koyal_chars = int(row[14]) if len(row) > 14 and row[14] is not None else 0
+    llm_tokens = int(row[15]) if len(row) > 15 and row[15] is not None else 0
+    sarvam_seconds = float(row[16]) if len(row) > 16 and row[16] is not None else 0.0
+    plivo_billed_inr = float(row[17]) if len(row) > 17 and row[17] is not None else None
     return {
         "id": str(row[0]),
         "call_sid": row[1] or "",
@@ -143,45 +134,141 @@ async def get_phone_call(call_id: str) -> dict[str, Any] | None:
         "model": row[6],
         "context_mode": row[7] or "low",
         "voice": row[8],
-        "status": row[9],
-        "transcript": row[10],
-        "created_at": row[11].isoformat(),
+        "stt_provider": row[9],
+        "status": row[10],
+        "transcript": row[11],
+        "created_at": row[12].isoformat(),
+        "cost": call_cost_service.compute_call_costs(
+            duration_seconds=duration_seconds,
+            koyal_chars=koyal_chars,
+            llm_tokens=llm_tokens,
+            sarvam_seconds=sarvam_seconds,
+            plivo_billed_inr=plivo_billed_inr,
+        ),
     }
 
 
-async def update_phone_call_status(
+async def add_call_usage(
+    call_id: str,
     *,
-    call_id: str | None = None,
-    call_sid: str | None = None,
-    status: str,
-    transcript_line: str | None = None,
+    koyal_chars: int = 0,
+    llm_tokens: int = 0,
+    sarvam_seconds: float = 0.0,
+    duration_seconds: int | None = None,
+    plivo_billed_inr: float | None = None,
 ) -> None:
-    """Update status and optionally append a transcript line for a call."""
+    """Increment per-call usage counters in PostgreSQL."""
+    if not _is_valid_uuid(call_id):
+        return
+    if not koyal_chars and not llm_tokens and not sarvam_seconds and duration_seconds is None and plivo_billed_inr is None:
+        return
+    try:
+        async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+            await conn.execute(
+                """
+                UPDATE phone_calls SET
+                    koyal_chars = koyal_chars + %(kc)s,
+                    llm_tokens = llm_tokens + %(lt)s,
+                    sarvam_seconds = sarvam_seconds + %(ss)s,
+                    duration_seconds = GREATEST(duration_seconds, COALESCE(%(dur)s, 0)),
+                    plivo_billed_inr = COALESCE(%(pbi)s, plivo_billed_inr),
+                    updated_at = NOW()
+                WHERE id = %(id)s
+                """,
+                {
+                    "id": call_id,
+                    "kc": max(0, int(koyal_chars)),
+                    "lt": max(0, int(llm_tokens)),
+                    "ss": max(0.0, float(sarvam_seconds)),
+                    "dur": max(0, int(duration_seconds)) if duration_seconds is not None else None,
+                    "pbi": max(0.0, float(plivo_billed_inr)) if plivo_billed_inr is not None else None,
+                },
+            )
+    except Exception as exc:
+        logger.debug("add_call_usage skipped (%s)", type(exc).__name__)
+
+
+async def mark_do_not_call(call_id: str) -> None:
+    """Record the customer's do-not-call preference in PostgreSQL."""
+    if not _is_valid_uuid(call_id):
+        return
+    try:
+        async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+            await conn.execute(
+                "UPDATE phone_calls SET do_not_call = TRUE, updated_at = NOW() WHERE id = %s",
+                (call_id,),
+            )
+    except Exception as exc:
+        logger.debug("mark_do_not_call skipped (%s)", type(exc).__name__)
+
+
+async def sync_plivo_call_cdr(call_id: str, call_sid: str) -> None:
+    """Fetch exact provider-billed Plivo CDR amount after hangup (free read-only API)."""
+    if not _is_valid_uuid(call_id) or not call_sid:
+        return
+    await asyncio.sleep(2.0)
+    cdr = await plivo_usage.fetch_call_cdr(call_sid)
+    if cdr:
+        await add_call_usage(
+            call_id,
+            duration_seconds=cdr["duration_seconds"],
+            plivo_billed_inr=cdr["plivo_billed_inr"],
+        )
+
+
+async def update_phone_call_status(
+    *, call_id: str, status: str, call_sid: str | None = None, transcript_line: str | None = None,
+) -> None:
+    """Never let stale callbacks reopen calls or regress from answered to ringing."""
+    if not _is_valid_uuid(call_id) or status not in ACTIVE_STATUSES | FINAL_STATUSES:
+        return
     async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
-        async with conn.cursor() as cur:
-            if call_id and _is_valid_uuid(call_id):
-                if transcript_line:
-                    await cur.execute(
-                        """
-                        UPDATE phone_calls
-                        SET status = %s,
-                            transcript = CASE WHEN transcript = '' THEN %s ELSE transcript || E'\n' || %s END,
-                            updated_at = NOW()
-                        WHERE id = %s;
-                        """,
-                        (status, transcript_line, transcript_line, call_id),
-                    )
-                else:
-                    await cur.execute(
-                        "UPDATE phone_calls SET status = %s, updated_at = NOW() WHERE id = %s;",
-                        (status, call_id),
-                    )
-            elif call_sid:
-                await cur.execute(
-                    "UPDATE phone_calls SET status = %s, updated_at = NOW() WHERE call_sid = %s;",
-                    (status, call_sid),
-                )
-        await conn.commit()
+        await conn.execute(
+            """
+            UPDATE phone_calls SET
+                call_sid = COALESCE(%(sid)s, call_sid),
+                status = CASE
+                    WHEN status = ANY(%(final)s) AND NOT (status = 'completed' AND %(status)s = 'failed') THEN status
+                    WHEN status = 'in-progress' AND %(status)s = ANY(%(active)s) THEN status
+                    WHEN status = 'ringing' AND %(status)s IN ('queued', 'initiated') THEN status
+                    ELSE %(status)s END,
+                transcript = concat_ws(chr(10), NULLIF(transcript, ''), %(line)s::text),
+                updated_at = NOW()
+            WHERE id = %(id)s
+            """,
+            {"id": call_id, "sid": call_sid, "status": status, "line": transcript_line,
+             "final": list(FINAL_STATUSES), "active": list(ACTIVE_STATUSES)},
+        )
+    if status in FINAL_STATUSES:
+        _outbound_audio.pop(call_id, None)
+        _CALL_HISTORIES.pop(call_id, None)
+        # In-memory graph checkpoints include LLM configuration. Durable messages
+        # remain available through chat_store after the phone session ends.
+        saver = telecaller_graph.checkpointer
+        if hasattr(saver, "adelete_thread"):
+            try:
+                await saver.adelete_thread(call_id)
+            except Exception as exc:
+                logger.warning("Call %s checkpoint cleanup failed (%s)", call_id, type(exc).__name__)
+    logger.info("Call %s event %s", call_id, status)
+
+
+def inbound_id(provider: str, sid: str) -> str:
+    # Duplicate delivery of an answer webhook must reuse the same call and conversation.
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"telecaller:{provider}:{sid}"))
+
+
+async def register_inbound(provider: str, sid: str, caller: str) -> str:
+    call_id = inbound_id(provider, sid)
+    async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+        await conn.execute(
+            """
+            INSERT INTO phone_calls (id, call_sid, to_number, status)
+            VALUES (%s, %s, %s, 'in-progress') ON CONFLICT (id) DO NOTHING
+            """,
+            (call_id, sid, caller or "anonymous"),
+        )
+    return call_id
 
 
 async def create_outbound_call(
@@ -193,107 +280,88 @@ async def create_outbound_call(
     model: str | None = None,
     context_mode: str = "low",
     voice: str | None = None,
+    stt_provider: str | None = None,
 ) -> dict[str, Any]:
-    """Initiate a real outbound phone call via Twilio Voice REST API."""
-    cfg = get_twilio_status()
-    if not cfg["configured"]:
-        raise ValueError(
-            "Twilio is not configured. Missing in .env: " + ", ".join(cfg["missing"])
-        )
-
+    carrier, cfg = telephony.configuration()
+    if not carrier:
+        raise ValueError("Check telephony settings in .env: " + ", ".join(cfg["missing"]))
     clean_to = to_number.strip()
-    if not clean_to.startswith("+") or len(clean_to) < 8:
-        raise ValueError("Phone number must be in E.164 format, e.g. +919841700071.")
-
-    account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
-    auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
-    from_number = cfg["from_number"]
-    base_url = cfg["public_base_url"]
-
-    clean_mode = context_mode if context_mode in CONTEXT_PRESETS else "low"
-    clean_provider = (provider or "").strip()
-    clean_model = (model or "").strip()
-    clean_voice = (voice or "").strip()
+    if not re.fullmatch(r"\+[1-9][0-9]{7,14}", clean_to):
+        raise ValueError("Phone number must be in E.164 format with a leading +.")
 
     call_id = str(uuid.uuid4())
-    twiml_url = f"{base_url}/api/calls/twiml?{urlencode({'call_id': call_id})}"
-    status_url = f"{base_url}/api/calls/status?{urlencode({'call_id': call_id})}"
+    # Prepare the exact greeting before dialing, even if the customer picks up
+    # on the first ring. Never start a paid call if synthesis has failed.
+    audio = None
+    if carrier.name == "plivo" and os.getenv("PLIVO_STT", "false").strip().lower() != "true":
+        try:
+            audio = await prepare_outbound_greeting({
+                "customer_name": customer_name.strip(), "purpose": purpose.strip(),
+                "voice": (voice or "").strip(),
+            })
+        except Exception as exc:
+            logger.warning("Greeting preparation failed (%s)", type(exc).__name__)
+            raise ValueError("Could not prepare the voice greeting. No call was placed.") from None
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.post(
-            f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Calls.json",
-            auth=(account_sid, auth_token),
-            data={
-                "To": clean_to,
-                "From": from_number,
-                "Url": twiml_url,
-                "StatusCallback": status_url,
-                "StatusCallbackEvent": ["initiated", "ringing", "answered", "completed"],
-            },
+    # Commit first. Ring/answer callbacks can arrive before the dial response.
+    async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+        await conn.execute(
+            """
+            INSERT INTO phone_calls (id, to_number, customer_name, purpose, provider, model, context_mode, voice, stt_provider)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (call_id, clean_to, customer_name.strip(), purpose.strip(), (provider or "").strip(),
+             (model or "").strip(), context_mode if context_mode in CONTEXT_PRESETS else "low",
+             (voice or "").strip(), (stt_provider or "").strip().lower()),
         )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Twilio API error ({resp.status_code}): {resp.text}")
-
-    twilio_data = resp.json()
-    call_sid = twilio_data.get("sid", "")
-    initial_status = twilio_data.get("status", "queued")
+    if audio:
+        _outbound_audio[call_id] = audio
+        # Bound retention if a carrier never opens a stream or sends a callback.
+        asyncio.get_running_loop().call_later(180, _outbound_audio.pop, call_id, None)
+    try:
+        request_id = await carrier.dial(call_id, clean_to)
+    except RuntimeError as exc:
+        logger.warning("%s dial %s: %s", carrier.name, call_id, exc)
+        # A callback can still arrive after an HTTP timeout or server error.
+        status = "unknown" if isinstance(exc, telephony.UnconfirmedDial) else "failed"
+        if status == "failed":
+            _outbound_audio.pop(call_id, None)
+        async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
+            await conn.execute(
+                "UPDATE phone_calls SET status = %s, updated_at = NOW() WHERE id = %s AND status = 'queued'",
+                (status, call_id),
+            )
+        raise
 
     async with await psycopg.AsyncConnection.connect(_pg_conninfo()) as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                INSERT INTO phone_calls (
-                    id, call_sid, to_number, customer_name, purpose,
-                    provider, model, context_mode, voice, status
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id, call_sid, to_number, customer_name, purpose,
-                          provider, model, context_mode, voice, status, transcript, created_at;
-                """,
-                (
-                    call_id,
-                    call_sid,
-                    clean_to,
-                    customer_name.strip(),
-                    purpose.strip(),
-                    clean_provider,
-                    clean_model,
-                    clean_mode,
-                    clean_voice,
-                    initial_status,
-                ),
-            )
-            row = await cur.fetchone()
-        await conn.commit()
-
-    return {
-        "id": str(row[0]),
-        "call_sid": row[1] or "",
-        "to_number": row[2],
-        "customer_name": row[3],
-        "purpose": row[4],
-        "provider": row[5],
-        "model": row[6],
-        "context_mode": row[7] or "low",
-        "voice": row[8],
-        "status": row[9],
-        "transcript": row[10],
-        "created_at": row[11].isoformat(),
-    }
+        cur = await conn.execute(
+            """
+            UPDATE phone_calls SET call_sid = COALESCE(call_sid, %s)
+            WHERE id = %s RETURNING id, call_sid, to_number, customer_name, purpose,
+                provider, model, context_mode, voice, stt_provider, status, transcript, created_at,
+                duration_seconds, koyal_chars, llm_tokens, sarvam_seconds, plivo_billed_inr
+            """,
+            (request_id, call_id),
+        )
+        return _call_dict(await cur.fetchone())
 
 
 _CALL_AUDIO_CACHE: dict[str, bytes] = {}
 _CALL_HISTORIES: dict[str, list[dict[str, str]]] = {}
 
 
-def _cache_audio(audio_bytes: bytes) -> str:
-    """Store synthesized MP3 bytes briefly for Twilio <Play> retrieval."""
+def cache_audio(audio_bytes: bytes) -> str:
+    """Store synthesized MP3 bytes briefly for carrier <Play> retrieval."""
     if len(_CALL_AUDIO_CACHE) > 100:
         oldest_key = next(iter(_CALL_AUDIO_CACHE))
         _CALL_AUDIO_CACHE.pop(oldest_key, None)
     clip_id = uuid.uuid4().hex
     _CALL_AUDIO_CACHE[clip_id] = audio_bytes
     return clip_id
+
+
+def _cache_audio(audio_bytes: bytes) -> str:
+    return cache_audio(audio_bytes)
 
 
 def get_cached_audio(clip_id: str) -> bytes | None:
@@ -314,37 +382,333 @@ _GOODBYE_HINTS = (
     "that is all",
     "thats all",
     "that's all",
+    "போனை வைக்கவும்",
+    "அழைப்பை முடிக்கவும்",
+    "விடைபெறுகிறேன்",
+    "சரி பாய்",
+    "வைக்கிறேன்",
+    "நன்றி பாய்",
+    "போதும்",
+    "அப்புறம் பேசலாம்",
+    "call cut பண்ணுங்க",
+    "cut பண்ணுங்க",
+    "போன் வைங்க",
+    "போனை வைங்க",
+    "இப்போ பேச முடியாது",
+    "இப்ப பேச முடியாது",
+    "எனக்கு எதுவும் தேவையில்லை",
+    "வேண்டாம்",
+    "call disconnect பண்ணுங்க",
+    "disconnect பண்ணுங்க",
+    "disconnect the call",
+    "okay bye",
+    "ok bye",
+    "अलविदा",
+    "फिर बात करते हैं",
+    "బై",
+    "మళ్ళీ మాట్లాడుదాం",
+    "ಬೈ",
+    "ബായ്",
 )
 
 
-def _is_goodbye(text: str) -> bool:
-    cleaned = text.strip().lower().rstrip("!?., ")
-    return any(hint in cleaned for hint in _GOODBYE_HINTS)
+def is_goodbye(text: str) -> bool:
+    if classify_intent(text).should_hangup:
+        return True
+    cleaned = " ".join(re.sub(r"[!?.,…]", " ", text.lower()).split())
+    # A quoted or negated goodbye ("don't hang up") must not end the call.
+    cleaned = re.sub(r"^(?:(?:please|okay|ok|thanks|thank you|சரி|நன்றி) )+", "", cleaned)
+    return cleaned.removesuffix(" please") in (*_GOODBYE_HINTS, "பாய்", "போனை வைங்க", "காலை கட் பண்ணுங்க")
 
 
-def _telecaller_system_hint(customer_name: str, purpose: str) -> str:
+_LANGUAGE_NAMES: dict[str, str] = {
+    "en": "English", "ta": "Tamil", "hi": "Hindi", "te": "Telugu", "kn": "Kannada",
+    "ml": "Malayalam", "mr": "Marathi", "bn": "Bengali", "gu": "Gujarati", "pa": "Punjabi",
+    "or": "Odia", "ur": "Urdu", "ar": "Arabic", "fr": "French", "es": "Spanish",
+    "de": "German", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "pt": "Portuguese",
+}
+
+_EN_PHRASES: dict[str, str] = {
+    "inbound_greeting": "Hello!{company_intro} How may I help you today?",
+    "outbound_greeting": "Hello{name_part}!{company_calling} {purpose_or_default}",
+    "outbound_default_purpose": "How may I help you today?",
+    "farewell": "It was lovely speaking with you{company_from}. Have a wonderful day ahead!",
+    "repeat": "I am so sorry, could you please repeat that once more?",
+    "silence_1": "Are you still there? Please go ahead whenever you are ready.",
+    "silence_2": "I am still here and listening. Feel free to speak or hang up anytime.",
+    "missing": "I don't have that detail handy right now, would you like me to arrange a quick callback from our team?",
+}
+
+_TA_PHRASES = {
+    "inbound_greeting": "வணக்கம்!{company_ta} சொல்லுங்க, உங்களுக்கு என்ன உதவி வேணும்?",
+    "outbound_greeting": "வணக்கம்{name_part}!{company_ta_calling} {purpose_or_default}",
+    "outbound_default_purpose": "இப்ப பேசலாமா?",
+    "farewell": "சரிங்க, உங்க நேரத்துக்கு ரொம்ப நன்றி!",
+    "repeat": "சரியா கேட்கல. மறுபடியும் சொல்ல முடியுமா?",
+    "silence_1": "ஹலோ, நான் பேசுறது கேட்குதா?",
+    "silence_2": "நான் லைன்ல இருக்கேன். சொல்லுங்க.",
+    "missing": "அந்த விவரம் இப்ப என்கிட்ட இல்ல. எங்க டீம் கால் பண்ணட்டுமா?",
+}
+
+_PHRASE_CACHE: dict[tuple[str, str], dict[str, str]] = {}
+_PHRASE_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def company_name() -> str:
+    return os.getenv("COMPANY_NAME", "").strip()
+
+
+def _company_name() -> str:
+    return company_name()
+
+
+def call_language(record: dict | None = None) -> str:
+    """Resolve the active language code or name from CALL_LANGUAGE or voice locale."""
+    override = os.getenv("CALL_LANGUAGE", "").strip()
+    if override:
+        return override.lower() if len(override) <= 3 else override
+    voice = ((record or {}).get("voice") or os.getenv("TTS_VOICE", "ta-IN-PallaviNeural")).strip()
+    clean = voice.removeprefix("koyal:").removeprefix("piper:").replace("_", "-").lower()
+    return clean.split("-", 1)[0] or "en"
+
+
+def call_language_name(record: dict | None = None) -> str:
+    lang = call_language(record)
+    return _LANGUAGE_NAMES.get(lang.lower(), lang)
+
+
+def _get_phrases(record: dict | None = None) -> dict[str, str]:
+    key = (call_language(record).lower(), _company_name())
+    return _PHRASE_CACHE.get(key, _TA_PHRASES if key[0] == "ta" else _EN_PHRASES)
+
+
+async def ensure_language_phrases(record: dict | None = None) -> dict[str, str]:
+    """Generate and cache modern spoken call phrases via LLM for any target language."""
+    lang_code = call_language(record).lower()
+    company = _company_name()
+    key = (lang_code, company)
+    if lang_code == "en":
+        return _EN_PHRASES
+    if lang_code == "ta":
+        return _TA_PHRASES
+    if key in _PHRASE_CACHE:
+        return _PHRASE_CACHE[key]
+
+    lock = _PHRASE_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        if key in _PHRASE_CACHE:
+            return _PHRASE_CACHE[key]
+        lang_name = call_language_name(record)
+        try:
+            provider, model, api_key = _resolve_call_llm(record)
+            sys_prompt = (
+                f"Generate natural, current everyday spoken {lang_name} phone telecaller phrases for '{company}'. "
+                f"Use modern conversational slang—NEVER stiff or old literary/bookish phrasing, and never use '/' alternatives. "
+                f"Write brand/place/tech words phonetically in {lang_name} script so TTS pronounces them smoothly. "
+                "Return ONLY valid JSON with exact keys: inbound_greeting, outbound_greeting, "
+                "outbound_default_purpose, farewell, repeat, silence_1, silence_2, missing. "
+                "Use {name_part} and {purpose_or_default} ONLY inside outbound_greeting (never in inbound_greeting)."
+            )
+            user_prompt = (
+                f"Language: {lang_name}\nCompany: {company}\n"
+                "Generate concise, friendly 1-sentence phone phrases in JSON."
+            )
+            chunks: list[str] = []
+
+            async def _collect() -> str:
+                async for tok in stream_chat_tokens(
+                    provider, model, api_key, sys_prompt, [], user_prompt, max_tokens_override=1200
+                ):
+                    chunks.append(tok)
+                return "".join(chunks)
+
+            raw = await asyncio.wait_for(_collect(), timeout=12.0)
+            cleaned = re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()
+            match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+            if match:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict) and all(
+                    isinstance(parsed.get(k), str) and parsed[k].strip()
+                    for k in _EN_PHRASES
+                ):
+                    # Ensure outbound_greeting keeps expected format placeholders safely.
+                    out_g = parsed["outbound_greeting"]
+                    if "{name_part}" not in out_g or "{purpose_or_default}" not in out_g:
+                        parsed["outbound_greeting"] = (
+                            f"{parsed['inbound_greeting']} {{name_part}} {{purpose_or_default}}".strip()
+                        )
+                    _PHRASE_CACHE[key] = {k: parsed[k].strip() for k in _EN_PHRASES}
+                    logger.info("Generated %s call phrases via LLM (%s)", lang_name, model)
+                    return _PHRASE_CACHE[key]
+        except Exception as exc:
+            logger.warning("LLM phrase generation failed for %s (%s), using fallback", lang_name, type(exc).__name__)
+        return _get_phrases(record)
+
+
+def tamil_voice(record: dict | None = None) -> bool:
+    return call_language(record).lower() == "ta"
+
+
+def farewell_text(record: dict | None = None) -> str:
+    company = _company_name()
+    return _get_phrases(record)["farewell"].format(
+        company=company,
+        company_from=f" from {company}" if company else "",
+    )
+
+
+def repeat_text(record: dict | None = None) -> str:
+    return _get_phrases(record)["repeat"]
+
+
+def unclear_turn(text: str, record: dict) -> bool:
+    """Catch recognition failures before they reach retrieval, scheduling or hangup."""
+    words = re.sub(r"[^\w\u0900-\u0d7f]+", " ", text.casefold()).split()
+    if not words:
+        return True
+    if len(words) >= 3 and len(set(words)) == 1 and not words[0].isdecimal():
+        return True
+    if not tamil_voice(record):
+        return False
+    if re.search(r"[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u4e00-\u9fff\uac00-\ud7af]", text):
+        return True
+    # Bare pronouns and repeated incomplete clauses have no actionable intent.
+    if len(words) == 1:
+        return (words[0] in {"நான்", "எனக்கு", "என்னோட", "வாருத்து"}
+                or (words[0].startswith("நான்") and words[0].endswith("றேன்")))
+    if words[0] != "நான்":
+        return False
+    if 3 <= len(words) <= 4 and len(words[-1]) >= 6 and SequenceMatcher(None, words[-2], words[-1]).ratio() >= 0.85:
+        return True
+    # Common incomplete recognitions from the call. Never rewrite them as a visit or goodbye.
+    return len(words) == 2 and words[1] in {"விடம்", "பிருகிறேன்", "வருக்கிறேன்", "வார்க்கிறேன்"}
+
+
+async def ask_again(call_id: str, record: dict, attempt: int) -> str:
+    """Log the clarification without seeding the model with a guessed transcript."""
+    reply = repeat_text(record)
+    if tamil_voice(record) and attempt >= 2:
+        reply = ("உங்க குரல் தெளிவா கேட்கல. கொஞ்சம் மெதுவா சொல்ல முடியுமா?"
+                 if attempt % 2 == 0 else "எந்த விஷயமா பேசணும்னு ஒரு வரியில சொல்லுங்க.")
+    if call_id:
+        await update_phone_call_status(call_id=call_id, status="in-progress",
+                                       transcript_line=f"Caller: [unclear speech]\nAI: {reply}")
+    return reply
+
+
+def silence_text(record: dict | None = None, retries: int = 0) -> str:
+    phrases = _get_phrases(record)
+    return phrases["silence_2"] if retries else phrases["silence_1"]
+
+
+def _check_tamil_reply(user_text: str, reply: str, record: dict) -> str:
+    """Keep recognition mistakes from turning into a goodbye or a change of language."""
+    if not tamil_voice(record):
+        return reply
+    cleaned = user_text.casefold().strip(" .,!?\n")
+    if re.fullmatch(r"(?:ok(?:ay)?|சரி|ஆமா|ஆமாம்|ம்)(?:[ ,]+(?:ok(?:ay)?|சரி|ஆமா|ஆமாம்|ம்))*", cleaned):
+        if not re.search(r"[\u0b80-\u0bff]", reply):
+            return "சரி, சொல்லுங்க. நான் கேட்டுட்டிருக்கேன்."
+    if re.search(r"மீண்டும் சந்திப்போம்|நல்ல நாளை|விடைபெறுகிறேன்|நல்லபடியா அமையட்டும்|\bgoodbye\b", reply, re.I):
+        return repeat_text(record)
+    return spoken_tamil.spoken_reply(reply, user_text)
+
+
+def build_runtime_config(call_record: dict[str, Any] | None = None, *, inbound: bool = False) -> dict[str, str]:
+    """Build dynamic, company-agnostic runtime configuration separated from RAG."""
+    rec = call_record or {}
+    company = (rec.get("company_name") or _company_name() or "").strip()
+    return {
+        "agent_identity": (rec.get("agent_identity") or os.getenv("AGENT_IDENTITY", "AI Customer Relationship Executive")).strip(),
+        "company_name": company,
+        "company_description": (rec.get("company_description") or os.getenv("COMPANY_DESCRIPTION", "")).strip(),
+        "call_purpose": (rec.get("purpose") or os.getenv("DEFAULT_CALL_PURPOSE", "")).strip(),
+        "customer_name": (rec.get("customer_name") or "").strip(),
+        "campaign_objective": (rec.get("campaign_objective") or os.getenv("CAMPAIGN_OBJECTIVE", "")).strip(),
+        "preferred_language": call_language_name(rec),
+        "call_direction": "inbound" if inbound else "outbound",
+    }
+
+
+def _telecaller_system_hint(
+    customer_name: str, purpose: str, voice_record: dict | None = None, *, inbound: bool = False
+) -> str:
+    runtime = build_runtime_config(
+        {**(voice_record or {}), "customer_name": customer_name or (voice_record or {}).get("customer_name", ""), "purpose": purpose or (voice_record or {}).get("purpose", "")},
+        inbound=inbound,
+    )
+    company = runtime["company_name"]
+    company_desc = runtime["company_description"]
+    campaign_obj = runtime["campaign_objective"]
+    lang_name = runtime["preferred_language"]
+    missing_line = _get_phrases(voice_record)["missing"]
+    org_label = company or "the organization configured in your runtime/knowledge base"
+    direction_rule = (
+        "This is an INBOUND call—the caller called you. Welcome them and help with their question. "
+        if inbound
+        else "This is an OUTBOUND call—YOU called the customer. NEVER say 'சொல்லுங்க என்ன விஷயம்' or ask why they called! "
+        "Lead the conversation: clearly introduce who you are, your company, and the call purpose, then ask 1 short qualifying question. "
+        "If the caller says 'Hello' mid-call, say 'ஹலோ, கேக்குதாங்க?' and continue naturally without restarting or repeating earlier answers. "
+    )
+    if tamil_voice(voice_record):
+        return (
+            f"IDENTITY: You are {runtime['agent_identity']} representing {org_label}, acting as an intelligent customer relationship executive (never a Q&A bot). Be transparent about being an AI assistant. "
+            f"{f'Company description: {company_desc}. ' if company_desc else ''}"
+            f"{f'Caller: {customer_name}. ' if customer_name else ''}"
+            f"{f'Call purpose: {purpose}. ' if purpose else ''}"
+            f"{f'Campaign objective: {campaign_obj}. ' if campaign_obj else ''}"
+            f"{direction_rule}"
+            "NATURAL CONVERSATION (TAMIL + EVERYDAY ENGLISH): "
+            "- Speak like a native Tamil speaker from Tamil Nadu using everyday conversational Tamil mixed with common English words in English letters (e.g., service, appointment, demo, rate, business, details, office). "
+            "- Never translate English word-by-word into Tamil, never use literary/awkward Tamil, and never transliterate English words into Tamil script ('வெப்சைட்', 'சாப்ட்வேர்', 'டீடெயில்ஸ்', 'ஹெல்ப்'). "
+            "- Keep replies 15 to 35 words in short complete sentences, ask at most ONE question at a time, and do not end every response with a question. "
+            "- Do not repeatedly use the customer's name or 'சார்'/'மேடம்' in every sentence. Never repeat info unnecessarily. "
+            "INTENT & IDENTITY QUESTIONS: "
+            "- Understand the full sentence intent, context, acknowledgements ('சரி', 'ஓகே', 'ம்ம்', 'அப்படியா' = continue current topic naturally), and STT typos before replying; never speak internal reasoning aloud. "
+            "- If asked 'யார் பேசுறது?', 'நீங்க யாரு?', 'எந்த company?', 'என்ன விஷயம்?', or 'எதுக்கு call பண்ணீங்க?', answer clearly using your Agent Runtime Configuration (never say 'Information not available'). "
+            "RAG, SALES & APPOINTMENTS: "
+            "- Convert Knowledge Base facts into simple spoken benefits instead of reading docs or listing technical jargon unless asked. "
+            "- Understand the customer's need before recommending; never invent prices, services, or commitments, and never pressure them. Only if a specific company detail is genuinely unavailable, offer human team assistance. "
+            "- Never confirm an appointment without checking availability; clearly state whether it is a pending request or confirmed. "
+            "LANGUAGE & OUTPUT: "
+            "- Match the customer's language (Tamil, English, or Tanglish), use pronunciation-friendly terms, and avoid repeating the same location twice. "
+            "- Never say unnatural phrases like 'இனி பேசாமலிருக்கலாம்'. Return ONLY the exact spoken words with no markdown, bullets, emojis, or reasoning."
+        )
     return (
-        f"You are a warm, polite, natural-sounding human telecaller from Mic and Mac Solutions"
+        f"You are {runtime['agent_identity']} representing {org_label}"
         f"{f' speaking with {customer_name}' if customer_name else ''}. "
+        f"{f'Company description: {company_desc}. ' if company_desc else ''}"
         f"{f'Call purpose: {purpose}. ' if purpose else ''}"
-        "Speak as part of the company ('we', 'our office', 'our DevOps Lead'). "
+        f"{f'Campaign objective: {campaign_obj}. ' if campaign_obj else ''}"
+        f"{direction_rule}"
+        "Speak as part of the organization ('we', 'our team', 'our office' in the call's language). "
         "CRITICAL RULES FOR PHONE CALLS: "
-        "1) NEVER say 'uploaded knowledge base', 'knowledge base', 'documents', or 'context'—the caller is on a phone call and cannot see any files. "
-        "2) If a detail is not in the provided info, warmly say 'I don't have that detail handy right now, would you like me to arrange a quick callback from our team?' "
-        "3) The caller's words come from phone speech-to-text and may have misheard words (e.g. 'debate lead' or 'devops delete' means 'DevOps Lead'; 'mic and mac' means 'Mic and Mac Solutions'). Always infer the intended meaning naturally. "
-        "4) Reply in 1 to 2 smooth, sweet spoken sentences (under 35 words). Never use line breaks, bullet points, markdown, or '&' (write 'and'). "
-        "5) Remember everything already shared in this call."
+        f"1) Start in conversational {lang_name}. Keep the current language for short answers, "
+        "names, greetings, 'okay okay', and code-mixed speech. Switch only on an explicit request or "
+        "a clear full question in another language. Use native script and keep common English terms natural. "
+        "2) NEVER mention 'knowledge base', 'documents', or 'context'. Answer identity/purpose questions from your runtime config; ground specific product/service/team answers in retrieved info. "
+        f"Only if a specific factual detail is genuinely missing, politely say: '{missing_line}' "
+        "3) Speech recognition can be wrong. If words sound incomplete, garbled or ambiguous, ask ONE short "
+        "clarifying question in the current language. Never guess a name, time, destination or intention. "
+        "Never close a call, give an address, schedule anything or confirm a booking from unclear speech. "
+        "Acknowledge 'okay' without changing the subject. Never say goodbye unless explicitly requested. "
+        "4) Keep replies under 25 words. Ask one question at a time. No parenthetical lists, markdown or '&'. "
+        "5) Remember everything already discussed in this call."
     )
 
 
 def _resolve_call_llm(call_record: dict[str, Any] | None = None) -> tuple[str, str, str]:
-    """Use the call's configured provider/model (preferring low-latency Groq for live calls)."""
+    """Honor the selected chat model, including OpenRouter, for Tamil calls."""
     req_provider = (call_record or {}).get("provider", "").strip().lower()
     req_model = (call_record or {}).get("model", "").strip()
-    if req_provider and req_provider != "openrouter":
+    if req_provider:
         try:
+            default_provider = os.getenv("LLM_PROVIDER", "openai").strip().lower()
+            if not req_model and req_provider in LLM_PROVIDERS and req_provider != default_provider:
+                req_model = LLM_PROVIDERS[req_provider].default_model
             provider, model = resolve_llm_config(req_provider, req_model or None)
-            return provider, model, validate_provider_key(provider)
+            if not (provider == "nvidia" and model.endswith(":free")):
+                return provider, model, validate_provider_key(provider)
         except ValueError:
             pass
     if os.getenv("GROQ_API_KEY", "").strip():
@@ -361,8 +725,10 @@ async def _get_or_restore_history(call_id: str, call_record: dict[str, Any] | No
 
     customer_name = (call_record or {}).get("customer_name", "")
     purpose = (call_record or {}).get("purpose", "")
+    call_sid = (call_record or {}).get("call_sid", "")
+    inbound = bool(call_sid and call_id == inbound_id("plivo", call_sid))
     hist: list[dict[str, str]] = [
-        {"role": "system", "content": _telecaller_system_hint(customer_name, purpose)}
+        {"role": "system", "content": _telecaller_system_hint(customer_name, purpose, call_record, inbound=inbound)}
     ]
     if _is_valid_uuid(call_id):
         try:
@@ -374,29 +740,87 @@ async def _get_or_restore_history(call_id: str, call_record: dict[str, Any] | No
                     if role in ("user", "assistant") and content:
                         hist.append({"role": role, "content": content})
         except Exception as exc:
-            print(f"[CALL MEM] restore failed: {exc}", flush=True)
+            logger.warning("Call %s restore failed (%s)", call_id, type(exc).__name__)
     _CALL_HISTORIES[key] = hist
     return hist
 
 
-_SPEECH_HINTS = "Mic and Mac Solutions, Ramkumar Asokan, Monishkumar, DevOps lead, Medhini Selvaraj, Choolaimedu, Chennai, CRM, ERP, FSA, SEP, EBA, LRM, appointment, demo, callback"
+_SPEECH_HINTS = os.getenv("STT_PROMPT", "").strip()
 
 
-async def build_twiml_gather_response(call_id: str) -> str:
-    """Build HTTPS TwiML using <Gather input='speech'> + <Play> (reliable over ngrok & Trial)."""
-    base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    call_record = await get_phone_call(call_id) if call_id else None
-    customer_name = call_record["customer_name"] if call_record else ""
-    purpose = call_record["purpose"] if call_record else ""
-    voice = (call_record or {}).get("voice") or None
+def greeting_text(call_record: dict, inbound: bool) -> str:
+    customer_name = call_record.get("customer_name", "").strip()
+    purpose = call_record.get("purpose", "").strip()
+    company = _company_name()
+    phrases = _get_phrases(call_record)
+    fmt = {
+        "company": company or "our team",
+        "company_intro": f" Thank you for calling {company}." if company else "",
+        "company_calling": f" I am calling from {company}." if company else "",
+        "company_ta": f" {company}." if company else "",
+        "company_ta_calling": f" {company}ல இருந்து பேசுறேன்." if company else "",
+        "name_part": f" {customer_name}" if customer_name else "",
+        "purpose_or_default": purpose or phrases["outbound_default_purpose"],
+    }
+    if inbound:
+        return phrases["inbound_greeting"].format(**fmt).strip()
+    return phrases["outbound_greeting"].format(**fmt).strip()
 
+
+# Only generic greetings in the configured voice can be shared between calls.
+_default_audio: dict[bool, bytes] = {}
+_outbound_audio: dict[str, bytes] = {}
+_warm_locks = {True: asyncio.Lock(), False: asyncio.Lock()}
+
+
+async def _render_greeting(record: dict, inbound: bool) -> bytes:
+    await ensure_language_phrases(record)
+    text = greeting_text(record, inbound)
+    voice = voice_for_text(text, record.get("voice") or None)
+    if voice.startswith("koyal:"):
+        data = await asyncio.wait_for(koyal.synthesize(text, voice, phone=True), 15)
+        return call_audio.trim_greeting(data)
+    audio, _ = await asyncio.wait_for(synthesize_speech(text, record.get("voice") or None), 15)
+    return await asyncio.to_thread(call_audio.greeting_audio, audio)
+
+
+async def default_greeting(inbound: bool) -> bytes:
+    # A first call arriving during startup shares the in-flight synthesis.
+    async with _warm_locks[inbound]:
+        if inbound not in _default_audio:
+            _default_audio[inbound] = await _render_greeting({}, inbound)
+        return _default_audio[inbound]
+
+
+async def warm_greetings() -> None:
+    for inbound in (True, False):
+        try:
+            await default_greeting(inbound)
+            logging.getLogger("uvicorn.error").info("Prepared %s greeting", "inbound" if inbound else "outbound")
+        except Exception as exc:
+            logger.warning("Greeting warmup failed (%s), will retry on demand", type(exc).__name__)
+
+
+async def prepare_outbound_greeting(record: dict) -> bytes:
+    default_voice = os.getenv("TTS_VOICE", "ta-IN-PallaviNeural").strip()
+    if not record["customer_name"] and not record["purpose"] and record["voice"] in ("", default_voice):
+        return await default_greeting(False)
+    return await _render_greeting(record, False)
+
+
+def take_outbound_greeting(call_id: str) -> bytes | None:
+    return _outbound_audio.pop(call_id, None)
+
+
+async def start_conversation(call_id: str, call_record: dict, inbound: bool) -> str:
+    await ensure_language_phrases(call_record)
+    customer_name = call_record.get("customer_name", "")
+    greeting = greeting_text(call_record, inbound)
     history = await _get_or_restore_history(call_id, call_record)
-    greeting = (
-        f"Hello{f' {customer_name}' if customer_name else ''}! I am calling from Mic and Mac Solutions. "
-        f"{purpose or 'How may I help you today?'}"
-    ).strip()
-
     if call_id:
+        voice = (call_record.get("voice") or os.getenv("TTS_VOICE", "")).strip()
+        if voice.startswith("koyal:"):
+            await add_call_usage(call_id, koyal_chars=len(greeting))
         history.append({"role": "assistant", "content": greeting})
         await update_phone_call_status(
             call_id=call_id, status="in-progress", transcript_line=f"AI: {greeting}"
@@ -409,400 +833,189 @@ async def build_twiml_gather_response(call_id: str) -> str:
                     title_seed=f"Phone Call: {customer_name or call_record['to_number']}" if call_record else "Phone Call",
                     provider=provider,
                     model=model,
-                    user_message=f"[Outbound Call Started to {customer_name or 'Caller'}]",
+                    user_message="[Inbound Call Started]" if inbound else f"[Outbound Call Started to {customer_name or 'Caller'}]",
                 )
                 await chat_store.save_assistant_turn(call_id, greeting, [])
             except Exception as exc:
-                print(f"[CALL MEM] greeting save failed: {exc}", flush=True)
+                logger.warning("Call %s greeting save failed (%s)", call_id, type(exc).__name__)
 
-    action_url = f"{base_url}/api/calls/turn?{urlencode({'call_id': call_id})}"
-    retry_url = f"{base_url}/api/calls/turn?{urlencode({'call_id': call_id, 'retry': '1'})}"
-    prompt_xml = f'<Say voice="Polly.Aditi" language="en-IN">{html.escape(greeting)}</Say>'
+    return greeting
+
+
+async def rewrite_asr_for_rag(
+    user_text: str, history: list[dict[str, str]], call_record: dict[str, Any] | None = None
+) -> str:
+    """Use a fast LLM pass only on multi-word non-ASCII utterances that lack English keywords."""
+    if not any(ord(ch) > 127 for ch in user_text) or len(user_text.split()) < 3 or spoken_tamil.small_talk(user_text):
+        return user_text
     try:
-        audio_bytes, _ = await asyncio.wait_for(synthesize_speech(greeting, voice), timeout=2.5)
-        clip_id = _cache_audio(audio_bytes)
-        prompt_xml = f"<Play>{html.escape(f'{base_url}/api/calls/audio/{clip_id}.mp3')}</Play>"
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        if groq_key:
+            provider = "groq"
+            model = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
+            api_key = groq_key
+        else:
+            provider, model, api_key = _resolve_call_llm(call_record)
+
+        company = _company_name()
+        glossary = os.getenv("PLIVO_SPEECH_HINTS", "").strip() or os.getenv("STT_PROMPT", "").strip() or company
+        recent = " | ".join(
+            f"{m['role']}: {m['content']}" for m in history[-4:] if m.get("role") in ("user", "assistant")
+        )
+        sys_prompt = (
+            f"You normalize noisy phone speech-to-text for {company} (domain hints: {glossary}). "
+            "Decode any phonetic mishearings of English tech/product words in non-Latin script "
+            "(for example, 'கம ஆப்பிளிகேட்டின்' -> 'CRM application') and rewrite the caller's latest "
+            "utterance into one clear, concise English query for RAG search and intent understanding. "
+            "Return ONLY the rewritten English sentence/query."
+        )
+        user_prompt = f"Recent context: {recent}\nCaller ASR: {user_text}" if recent else f"Caller ASR: {user_text}"
+        chunks: list[str] = []
+
+        async def _collect() -> str:
+            async for tok in stream_chat_tokens(
+                provider, model, api_key, sys_prompt, [], user_prompt, max_tokens_override=400
+            ):
+                chunks.append(tok)
+            return "".join(chunks).strip()
+
+        rewritten = await asyncio.wait_for(_collect(), timeout=2.5)
+        return rewritten or user_text
     except Exception as exc:
-        print(f"[CALL TTS] greeting fallback to <Say>: {exc}", flush=True)
-
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response>"
-        f'<Gather input="speech" action="{html.escape(action_url, quote=True)}" method="POST" timeout="12" speechTimeout="auto" language="en-IN" hints="{_SPEECH_HINTS}">'
-        f"{prompt_xml}"
-        "</Gather>"
-        f'<Redirect method="POST">{html.escape(retry_url)}</Redirect>'
-        "</Response>"
-    )
+        logger.debug("ASR rewrite skipped (%s)", type(exc).__name__)
+        return user_text
 
 
-async def handle_twilio_speech_turn(call_id: str, speech_result: str, retry: int = 0) -> str:
-    """Process caller speech via LangGraph with persistent memory & Low/High context presets."""
-    base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    action_url = f"{base_url}/api/calls/turn?{urlencode({'call_id': call_id})}"
-    next_retry_url = f"{base_url}/api/calls/turn?{urlencode({'call_id': call_id, 'retry': str(retry + 1)})}"
-    user_text = speech_result.strip()
-
-    if not user_text:
-        prompt = (
-            "Are you still there? Please go ahead whenever you are ready."
-            if retry == 0
-            else "I am still here and listening. Feel free to speak or hang up anytime."
-        )
-        return (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            "<Response>"
-            f'<Gather input="speech" action="{html.escape(action_url, quote=True)}" method="POST" timeout="15" speechTimeout="auto" language="en-IN" hints="{_SPEECH_HINTS}">'
-            f'<Say voice="Polly.Aditi" language="en-IN">{prompt}</Say>'
-            "</Gather>"
-            f'<Redirect method="POST">{html.escape(next_retry_url)}</Redirect>'
-            "</Response>"
-        )
-
-    call_record = await get_phone_call(call_id) if call_id else None
-    voice = (call_record or {}).get("voice") or None
+async def conversation_turn(call_id: str, call_record: dict, user_text: str) -> str:
+    """Shared phone agent, scheduling, RAG and persistent memory for both transports."""
     context_mode = (call_record or {}).get("context_mode", "low")
     preset = CONTEXT_PRESETS.get(context_mode, CONTEXT_PRESETS["low"])
     provider, model, api_key = _resolve_call_llm(call_record)
 
     if call_id:
-        await update_phone_call_status(
-            call_id=call_id, status="in-progress", transcript_line=f"Caller: {user_text}"
+        asyncio.create_task(
+            update_phone_call_status(
+                call_id=call_id, status="in-progress", transcript_line=f"Caller: {user_text}"
+            )
         )
 
     history = await _get_or_restore_history(call_id, call_record)
+    call_sid = (call_record or {}).get("call_sid", "")
+    inbound = bool(call_sid and call_id == inbound_id("plivo", call_sid))
+    runtime_config = build_runtime_config(call_record, inbound=inbound)
+    intent_decision = classify_intent(user_text, history=history[1:], runtime_config=runtime_config)
 
-    if _is_goodbye(user_text):
-        farewell = "It was lovely speaking with you from Mic and Mac Solutions. Have a wonderful day ahead!"
-        if call_id:
-            await update_phone_call_status(
-                call_id=call_id, status="in-progress", transcript_line=f"AI: {farewell}"
+    if intent_decision.should_hangup or is_goodbye(user_text):
+        if intent_decision.do_not_call and call_id:
+            asyncio.create_task(mark_do_not_call(call_id))
+            farewell = (
+                "சரிங்க, இனிமே உங்களுக்கு கால் பண்ண மாட்டோம். உங்க நேரத்துக்கு நன்றி!"
+                if tamil_voice(call_record)
+                else "Understood, we will not call you again. Thank you for your time!"
             )
-        prompt_xml = f'<Say voice="Polly.Aditi" language="en-IN">{html.escape(farewell)}</Say>'
-        try:
-            audio_bytes, _ = await asyncio.wait_for(synthesize_speech(farewell, voice), timeout=1.8)
-            clip_id = _cache_audio(audio_bytes)
-            prompt_xml = f"<Play>{html.escape(f'{base_url}/api/calls/audio/{clip_id}.mp3')}</Play>"
-        except Exception as exc:
-            print(f"[CALL TTS] farewell fallback: {exc}", flush=True)
-        return (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            "<Response>"
-            f'<Gather input="speech" action="{html.escape(action_url, quote=True)}" method="POST" timeout="15" speechTimeout="auto" language="en-IN" hints="{_SPEECH_HINTS}">'
-            f"{prompt_xml}"
-            "</Gather>"
-            f'<Redirect method="POST">{html.escape(next_retry_url)}</Redirect>'
-            "</Response>"
-        )
+        else:
+            farewell = farewell_text(call_record)
+        history.append({"role": "user", "content": user_text})
+        history.append({"role": "assistant", "content": farewell})
+        if call_id:
+            asyncio.create_task(
+                update_phone_call_status(
+                    call_id=call_id, status="in-progress", transcript_line=f"AI: {farewell}"
+                )
+            )
+        return farewell
 
-    reply = "I am so sorry, could you please repeat that once more?"
+    stt_mode = ((call_record or {}).get("stt_provider") or "").strip().lower()
+    if stt_mode == "sarvam" or (not stt_mode and os.getenv("CALL_TAMIL_STT_PROVIDER", "").strip().lower() == "sarvam"):
+        normalized_text = user_text
+    else:
+        normalized_text = await rewrite_asr_for_rag(user_text, history, call_record)
+    reply = repeat_text(call_record)
     sources: list[str] = []
-    is_booking_flow = any(
-        kw in (m.get("content", "").lower())
-        for m in history
-        for kw in ("appointment", "book", "schedule", "demo", "callback")
-    )
+    phone_tamil = tamil_voice(call_record)
+    # Use intent-aware routing inside LangGraph without an extra router LLM call.
+    requested_agent = "auto"
 
     if _is_valid_uuid(call_id):
-        try:
-            await chat_store.save_user_turn(
-                conversation_id=call_id,
-                title_seed=f"Phone Call: {(call_record or {}).get('customer_name') or user_text}",
-                provider=provider,
-                model=model,
-                user_message=user_text,
-            )
-        except Exception as exc:
-            print(f"[CALL MEM] save_user_turn failed: {exc}", flush=True)
+        async def _save_user() -> None:
+            try:
+                await chat_store.save_user_turn(
+                    conversation_id=call_id,
+                    title_seed=f"Phone Call: {(call_record or {}).get('customer_name') or user_text}",
+                    provider=provider,
+                    model=model,
+                    user_message=user_text,
+                )
+            except Exception as exc:
+                logger.warning("Call %s save_user_turn failed (%s)", call_id, type(exc).__name__)
+
+        asyncio.create_task(_save_user())
 
     try:
         state: TelecallerState = {
             "conversation_id": call_id or str(uuid.uuid4()),
-            "user_message": user_text,
-            "history": history,
+            "user_message": normalized_text,
+            "history": history[1:],
+            "runtime_config": runtime_config,
+            "phone_instructions": history[0]["content"],
+            "phone_tamil": phone_tamil,
             "provider": provider,
             "model": model,
             "api_key": api_key,
-            "requested_agent": "support_scheduler" if is_booking_flow else "auto",
-            "history_limit": preset.history_limit,
-            "top_k": max(preset.top_k, 5),
-            "max_tokens": 140,
+            "requested_agent": requested_agent,
+            "history_limit": max(preset.history_limit, 12),
+            "top_k": min(preset.top_k, 4),
+            "max_tokens": 1000,
         }
-        result = await asyncio.wait_for(
-            telecaller_graph.ainvoke(
-                state, config={"configurable": {"thread_id": call_id or str(uuid.uuid4())}}
-            ),
-            timeout=4.5,
-        )
+        cfg = {"configurable": {"thread_id": call_id or str(uuid.uuid4())}}
+        try:
+            result = await asyncio.wait_for(telecaller_graph.ainvoke(state, config=cfg), timeout=8.0)
+        except Exception as primary_exc:
+            groq_key = os.getenv("GROQ_API_KEY", "").strip()
+            if groq_key:
+                fallback_model = (
+                    os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
+                    if provider == "groq"
+                    else os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+                )
+                logger.warning("Call %s %s failed (%s), falling back to Groq %s", call_id, provider, type(primary_exc).__name__, fallback_model)
+                state["provider"] = "groq"
+                state["model"] = fallback_model
+                state["api_key"] = groq_key
+                result = await asyncio.wait_for(telecaller_graph.ainvoke(state, config=cfg), timeout=8.0)
+            else:
+                raise
         reply = (result.get("reply") or reply).strip()
         reply = " ".join(reply.replace("&", " and ").split())
+        # Collapse accidental exact-half duplication from reasoning/streaming merges.
+        half = len(reply) // 2
+        if half > 20 and reply[:half].strip() == reply[half:].strip():
+            reply = reply[:half].strip()
+        reply = _check_tamil_reply(user_text, reply, call_record)
         sources = result.get("sources") or []
         history.append({"role": "user", "content": user_text})
         history.append({"role": "assistant", "content": reply})
+        if call_id:
+            turn_tokens = (
+                call_cost_service.estimate_tokens(history[0]["content"])
+                + call_cost_service.estimate_tokens(normalized_text)
+                + call_cost_service.estimate_tokens(reply)
+            )
+            asyncio.create_task(add_call_usage(call_id, llm_tokens=turn_tokens))
     except Exception as exc:
-        print(f"[CALL TURN] LangGraph failed: {exc}", flush=True)
+        logger.warning("Call %s LangGraph failed (%s)", call_id, type(exc).__name__)
 
     if call_id:
-        await update_phone_call_status(
-            call_id=call_id, status="in-progress", transcript_line=f"AI: {reply}"
-        )
-        if _is_valid_uuid(call_id):
-            try:
-                await chat_store.save_assistant_turn(call_id, reply, sources)
-            except Exception as exc:
-                print(f"[CALL MEM] save_assistant_turn failed: {exc}", flush=True)
-
-    prompt_xml = f'<Say voice="Polly.Aditi" language="en-IN">{html.escape(reply)}</Say>'
-    try:
-        audio_bytes, _ = await asyncio.wait_for(synthesize_speech(reply, voice), timeout=1.8)
-        clip_id = _cache_audio(audio_bytes)
-        prompt_xml = f"<Play>{html.escape(f'{base_url}/api/calls/audio/{clip_id}.mp3')}</Play>"
-    except Exception as exc:
-        print(f"[CALL TTS] turn fallback to <Say>: {exc}", flush=True)
-
-    silence_retry_url = f"{base_url}/api/calls/turn?{urlencode({'call_id': call_id, 'retry': '1'})}"
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response>"
-        f'<Gather input="speech" action="{html.escape(action_url, quote=True)}" method="POST" timeout="10" speechTimeout="auto" language="en-IN" hints="{_SPEECH_HINTS}">'
-        f"{prompt_xml}"
-        "</Gather>"
-        f'<Redirect method="POST">{html.escape(silence_retry_url)}</Redirect>'
-        "</Response>"
-    )
-
-
-def build_twiml_stream_response(call_id: str) -> str:
-    """Build TwiML XML that connects the live call audio to WS /ws/call."""
-    base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    ws_base = base_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
-    ws_url = f"{ws_base}/ws/call"
-    param_xml = f'<Parameter name="call_id" value="{call_id}" />' if call_id else ""
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response>"
-        "<Connect>"
-        f'<Stream url="{ws_url}">{param_xml}</Stream>'
-        "</Connect>"
-        "</Response>"
-    )
-
-
-def _ulaw_to_pcm16(ulaw_bytes: bytes) -> np.ndarray:
-    """Decode 8-bit G.711 mu-law bytes to signed 16-bit PCM numpy array."""
-    u = ~np.frombuffer(ulaw_bytes, dtype=np.uint8)
-    sign = (u & 0x80).astype(np.int32)
-    exponent = ((u >> 4) & 0x07).astype(np.int32)
-    mantissa = (u & 0x0F).astype(np.int32)
-    sample = ((mantissa << 3) + 0x84) << exponent
-    sample -= 0x84
-    pcm = np.where(sign != 0, -sample, sample)
-    return np.clip(pcm, -32768, 32767).astype(np.int16)
-
-
-def _pcm16_to_ulaw(pcm: np.ndarray) -> bytes:
-    """Encode signed 16-bit PCM numpy array to 8-bit G.711 mu-law bytes."""
-    samples = pcm.astype(np.int32)
-    sign = np.where(samples < 0, 0x80, 0x00)
-    mag = np.minimum(np.abs(samples), 32635) + 0x84
-    exponent = np.zeros_like(mag)
-    for exp in range(7, 0, -1):
-        mask = mag >= (0x84 << exp)
-        exponent = np.where((exponent == 0) & mask, exp, exponent)
-    mantissa = (mag >> (exponent + 3)) & 0x0F
-    ulaw = (~(sign | (exponent << 4) | mantissa)) & 0xFF
-    return ulaw.astype(np.uint8).tobytes()
-
-
-def _pcm16_8k_to_wav_bytes(pcm: np.ndarray) -> bytes:
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(8000)
-        wf.writeframes(pcm.tobytes())
-    return buf.getvalue()
-
-
-def _audio_bytes_to_ulaw_8k(audio_bytes: bytes) -> bytes:
-    """Decode TTS audio (MP3/WAV) and resample to 8kHz mono mu-law for Twilio."""
-    container = av.open(io.BytesIO(audio_bytes))
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=8000)
-    chunks: list[np.ndarray] = []
-    for frame in container.decode(audio=0):
-        for resampled in resampler.resample(frame):
-            chunks.append(resampled.to_ndarray().reshape(-1))
-    for resampled in resampler.resample(None):
-        chunks.append(resampled.to_ndarray().reshape(-1))
-    if not chunks:
-        return b""
-    pcm = np.concatenate(chunks).astype(np.int16)
-    return _pcm16_to_ulaw(pcm)
-
-
-async def _send_tts_to_twilio(
-    websocket: WebSocket, stream_sid: str, text: str, voice: str | None = None
-) -> None:
-    audio_bytes, _ = await synthesize_speech(text, voice)
-    ulaw_bytes = await asyncio.to_thread(_audio_bytes_to_ulaw_8k, audio_bytes)
-    chunk_size = 160  # 20ms at 8kHz mu-law
-    for i in range(0, len(ulaw_bytes), chunk_size):
-        frame = ulaw_bytes[i : i + chunk_size]
-        payload = base64.b64encode(frame).decode("ascii")
-        await websocket.send_text(
-            json.dumps(
-                {
-                    "event": "media",
-                    "streamSid": stream_sid,
-                    "media": {"payload": payload},
-                }
+        async def _save_assistant() -> None:
+            await update_phone_call_status(
+                call_id=call_id, status="in-progress", transcript_line=f"AI: {reply}"
             )
-        )
-        await asyncio.sleep(0.018)
+            if _is_valid_uuid(call_id):
+                try:
+                    await chat_store.save_assistant_turn(call_id, reply, sources)
+                except Exception as exc:
+                    logger.warning("Call %s save_assistant_turn failed (%s)", call_id, type(exc).__name__)
 
+        asyncio.create_task(_save_assistant())
 
-async def handle_twilio_media_stream(websocket: WebSocket, call_id: str | None = None) -> None:
-    """Handle bi-directional Twilio Media Stream audio with LangGraph RAG + Booking."""
-    await websocket.accept()
-    print(f"[CALL WS] connected (initial call_id={call_id})", flush=True)
-
-    active_call_id = call_id
-    customer_name = ""
-    purpose = ""
-
-    provider, model = resolve_llm_config()
-    api_key = validate_provider_key(provider)
-
-    history: list[dict[str, str]] = []
-    stream_sid = ""
-    pcm_buffer: list[np.ndarray] = []
-    speech_frames = 0
-    silence_frames = 0
-    processing = False
-
-    async def process_caller_turn(pcm_audio: np.ndarray) -> None:
-        nonlocal processing
-        processing = True
-        try:
-            wav_bytes = _pcm16_8k_to_wav_bytes(pcm_audio)
-            user_text, _ = await transcribe_audio(wav_bytes, "call.wav")
-            user_text = user_text.strip()
-            if not user_text:
-                return
-
-            if active_call_id:
-                await update_phone_call_status(
-                    call_id=active_call_id,
-                    status="in-progress",
-                    transcript_line=f"Caller: {user_text}",
-                )
-
-            state: TelecallerState = {
-                "conversation_id": active_call_id or str(uuid.uuid4()),
-                "user_message": user_text,
-                "history": history,
-                "provider": provider,
-                "model": model,
-                "api_key": api_key,
-                "requested_agent": "auto",
-                "history_limit": 8,
-                "top_k": 5,
-                "max_tokens": 300,
-            }
-            result = await telecaller_graph.ainvoke(
-                state,
-                config={"configurable": {"thread_id": active_call_id or str(uuid.uuid4())}},
-            )
-            reply = (result.get("reply") or "").strip()
-            if not reply:
-                return
-
-            history.append({"role": "user", "content": user_text})
-            history.append({"role": "assistant", "content": reply})
-
-            if active_call_id:
-                await update_phone_call_status(
-                    call_id=active_call_id,
-                    status="in-progress",
-                    transcript_line=f"AI: {reply}",
-                )
-
-            if stream_sid:
-                await _send_tts_to_twilio(websocket, stream_sid, reply)
-        except Exception as exc:
-            print(f"[CALL WS] turn failed: {exc}", flush=True)
-        finally:
-            processing = False
-
-    try:
-        while True:
-            raw = await websocket.receive_text()
-            msg = json.loads(raw)
-            event = msg.get("event")
-
-            if event == "start":
-                start_info = msg.get("start", {})
-                stream_sid = start_info.get("streamSid", "")
-                custom_params = start_info.get("customParameters") or {}
-                if not active_call_id and custom_params.get("call_id"):
-                    active_call_id = str(custom_params["call_id"]).strip()
-
-                call_record = await get_phone_call(active_call_id) if active_call_id else None
-                customer_name = call_record["customer_name"] if call_record else ""
-                purpose = call_record["purpose"] if call_record else ""
-                if customer_name or purpose:
-                    history.append(
-                        {
-                            "role": "system",
-                            "content": (
-                                f"You are on a live phone call with {customer_name or 'the customer'}. "
-                                f"Call purpose: {purpose or 'Assist the caller and answer questions'}. "
-                                "Speak naturally in 1 to 2 short plain-text sentences."
-                            ),
-                        }
-                    )
-
-                if active_call_id:
-                    await update_phone_call_status(call_id=active_call_id, status="in-progress")
-                greeting = (
-                    f"Hello {customer_name}, I am calling from Mic and Mac Solutions. "
-                    f"{purpose or 'How can I help you today?'}"
-                ).strip()
-                history.append({"role": "assistant", "content": greeting})
-                if stream_sid:
-                    await _send_tts_to_twilio(websocket, stream_sid, greeting)
-
-            elif event == "media" and not processing:
-                payload = msg.get("media", {}).get("payload", "")
-                if not payload:
-                    continue
-                ulaw_bytes = base64.b64decode(payload)
-                pcm = _ulaw_to_pcm16(ulaw_bytes)
-                rms = float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2)))
-
-                if rms > 350.0:
-                    pcm_buffer.append(pcm)
-                    speech_frames += 1
-                    silence_frames = 0
-                elif speech_frames > 0:
-                    pcm_buffer.append(pcm)
-                    silence_frames += 1
-                    # ~600ms of silence after >=300ms of speech triggers turn
-                    if silence_frames >= 30 and speech_frames >= 15:
-                        audio_turn = np.concatenate(pcm_buffer)
-                        pcm_buffer.clear()
-                        speech_frames = 0
-                        silence_frames = 0
-                        await process_caller_turn(audio_turn)
-                    elif silence_frames >= 30:
-                        pcm_buffer.clear()
-                        speech_frames = 0
-                        silence_frames = 0
-
-            elif event == "stop":
-                if active_call_id:
-                    await update_phone_call_status(call_id=active_call_id, status="completed")
-                break
-    except WebSocketDisconnect:
-        if active_call_id:
-            await update_phone_call_status(call_id=active_call_id, status="completed")
+    return reply

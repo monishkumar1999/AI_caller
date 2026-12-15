@@ -1,0 +1,63 @@
+.plivo-report {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-body);
+  width: 100%;
+  max-width: 1350px;
+  margin: 0 auto;
+}
+.plivo-report h2, .plivo-report h3 { margin: 0; color: var(--text-primary); }
+.plivo-report h2 { font-size: 22px; letter-spacing: -0.5px; }
+.plivo-report h3 { font-size: 15px; }
+.plivo-report p, .plivo-report article span, .usage-dates label {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.plivo-report p { margin: 5px 0 0; }
+.plivo-report article, .usage-dates {
+  min-width: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 18px;
+}
+.plivo-report .btn { padding: 9px 13px; font-size: 12px; }
+.usage-line, .usage-dates { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.usage-line { justify-content: space-between; }
+.usage-dates { align-items: flex-end; padding: 12px 16px; }
+.usage-dates label { display: grid; gap: 4px; }
+.usage-dates input {
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  padding: 7px 10px;
+  color-scheme: dark;
+}
+:root[data-theme="light"] .usage-dates input { color-scheme: light; }
+.usage-metrics, .usage-panels { display: grid; gap: 12px; }
+.usage-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.usage-metrics article:first-child { background: linear-gradient(120deg, var(--success-bg), var(--bg-panel)); border-color: var(--success-border); }
+.usage-metrics strong { display: block; color: var(--text-primary); font-size: 24px; margin-top: 6px; overflow-wrap: anywhere; }
+.usage-panels { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); }
+.usage-category { margin-top: 15px; }
+.usage-track { margin-top: 6px; background: var(--border-subtle); border-radius: 5px; height: 6px; }
+.usage-track i { display: block; height: 100%; background: var(--accent-cyan); border-radius: inherit; }
+.usage-category:first-of-type i { background: #818cf8; }
+.plivo-report dl > div { display: flex; justify-content: space-between; padding: 6px 0; }
+.plivo-report dd { font-weight: 700; margin: 0; }
+.plivo-report table { white-space: nowrap; margin: 14px 0; }
+.plivo-report :is(th,td):nth-child(n+5) { text-align: right; }
+.plivo-report [role="alert"] { color: var(--error-text); padding: 14px; background: var(--error-bg); border-radius: 10px; }
+@media (max-width: 1100px) {
+  .usage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .usage-panels { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  .usage-metrics { grid-template-columns: minmax(0, 1fr); }
+}

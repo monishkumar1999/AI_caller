@@ -9,6 +9,7 @@ from agents.rag_researcher import rag_researcher_node
 from agents.router import route_agent_node, route_rag_edge, route_specialist_edge
 from agents.support_scheduler import support_scheduler_node
 from graph.state import TelecallerState
+from services import spoken_tamil
 from services.rag_service import lookup_knowledge_base
 
 
@@ -21,6 +22,8 @@ async def retrieve_context_node(state: TelecallerState) -> dict[str, Any]:
         "",
     )
     search_query = f"{last_user_msg}\n{message}" if last_user_msg and len(message) < 80 else message
+    if state.get("phone_tamil"):
+        search_query = spoken_tamil.search_query(message, last_user_msg) or search_query
 
     sources: list[str] = []
     try:
@@ -48,6 +51,7 @@ def build_telecaller_graph():
         {
             "retrieve_context": "retrieve_context",
             "general_assistant": "general_assistant",
+            "support_scheduler": "support_scheduler",
         },
     )
     builder.add_conditional_edges(

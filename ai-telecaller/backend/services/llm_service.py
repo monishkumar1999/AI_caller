@@ -172,6 +172,19 @@ def get_models_summary() -> dict[str, Any]:
     }
 
 
+_OPENAI_CLIENTS: dict[tuple[str, str], AsyncOpenAI] = {}
+
+
+def _get_openai_client(api_key: str, base_url: str | None) -> AsyncOpenAI:
+    key = (base_url or "", api_key or "ollama")
+    client = _OPENAI_CLIENTS.get(key)
+    if client is None:
+        # Fail fast on 429/5xx so live calls switch to fallback immediately instead of stalling 4+ seconds on retries.
+        client = AsyncOpenAI(api_key=key[1], base_url=base_url, max_retries=0)
+        _OPENAI_CLIENTS[key] = client
+    return client
+
+
 async def stream_chat_tokens(
     provider: str,
     model: str,
@@ -198,7 +211,7 @@ async def stream_chat_tokens(
             if spec.base_url_env
             else spec.base_url
         )
-        client = AsyncOpenAI(api_key=api_key or "ollama", base_url=base_url)
+        client = _get_openai_client(api_key, base_url)
         messages: list[Any] = [
             {"role": "system", "content": system_prompt},
             *clean_history,
@@ -236,7 +249,7 @@ async def stream_chat_tokens(
         return
 
     if spec.kind == "google":
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, vertexai=api_key.startswith("AQ."))
         contents = [
             *[
                 genai_types.Content(

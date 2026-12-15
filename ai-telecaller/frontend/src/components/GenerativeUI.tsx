@@ -291,7 +291,7 @@ export function BookingFormCard({
   const handleDraft = () => {
     if (!name.trim() || !contact.trim()) return;
     setSubmitted(true);
-    const prompt = `Draft a demo/callback booking confirmation email to ramkumar@micandmac.net from ${name.trim()} (${contact.trim()}). Preferred time: ${preferredTime.trim() || "Flexible"}. Topic: ${topic.trim() || "Product Demo & Consultation"}.`;
+    const prompt = `Draft a demo/callback booking confirmation email to the team contact email from the knowledge base from ${name.trim()} (${contact.trim()}). Preferred time: ${preferredTime.trim() || "Flexible"}. Topic: ${topic.trim() || "Product Demo & Consultation"}.`;
     onSubmitToMail(prompt);
   };
 

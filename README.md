@@ -1,5 +1,7 @@
 # AI Telecaller Prototype
 
+For the FastAPI phone application, see [Plivo setup, Twilio fallback and offline tests](ai-telecaller/TELEPHONY.md). The instructions below run the separate WebRTC prototype.
+
 Minimal low-latency AI telecaller using Pipecat WebRTC, Deepgram STT, OpenAI GPT-4o-mini, Cartesia TTS, and pgvector.
 
 ## Quick Start

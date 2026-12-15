@@ -1,10 +1,24 @@
 import { FormEvent, useEffect, useState } from "react";
+import { PlivoUsage } from "./PlivoUsage";
 
-interface TwilioStatus {
+interface TelephonyStatus {
+  provider: string;
   configured: boolean;
   missing: string[];
   from_number: string;
   public_base_url: string;
+}
+
+interface CallCost {
+  duration_seconds: number;
+  plivo_inr: number;
+  plivo_source?: string;
+  koyal_chars: number;
+  llm_tokens: number;
+  token_inr: number;
+  sarvam_seconds: number;
+  sarvam_inr: number;
+  total_inr: number;
 }
 
 interface PhoneCallRecord {
@@ -17,9 +31,16 @@ interface PhoneCallRecord {
   model: string;
   context_mode: string;
   voice: string;
+  stt_provider?: string;
   status: string;
   transcript: string;
   created_at: string;
+  cost?: CallCost;
+}
+
+interface SttOption {
+  id: string;
+  label: string;
 }
 
 interface CallCenterPageProps {
@@ -27,6 +48,9 @@ interface CallCenterPageProps {
   model: string;
   contextMode: "low" | "high";
   voice: string;
+  sttOptions: SttOption[];
+  sttProvider: string;
+  onSttChange: (stt: string) => void;
   onBack: () => void;
 }
 
@@ -46,14 +70,27 @@ function statusLabel(status: string): string {
   return status.replace(/[-_]/g, " ");
 }
 
+function formatInr(amount: number): string {
+  return "₹" + amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+}
+
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
 export function CallCenterPage({
   provider,
   model,
   contextMode,
   voice,
+  sttOptions,
+  sttProvider,
+  onSttChange,
   onBack,
 }: CallCenterPageProps) {
-  const [twilio, setTwilio] = useState<TwilioStatus | null>(null);
+  const [telephony, setTelephony] = useState<TelephonyStatus | null>(null);
+  const carrier = telephony?.provider === "twilio" ? "Twilio" : telephony?.provider === "plivo" ? "Plivo" : "Telephony";
   const [calls, setCalls] = useState<PhoneCallRecord[]>([]);
   const [toNumber, setToNumber] = useState("");
   const [customerName, setCustomerName] = useState("");
@@ -65,6 +102,7 @@ export function CallCenterPage({
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [refreshing, setRefreshing] = useState(false);
+  const [showUsage, setShowUsage] = useState(false);
 
   useEffect(() => {
     setCallContextMode(contextMode);
@@ -76,7 +114,7 @@ export function CallCenterPage({
       const res = await fetch("/api/calls");
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Failed to load calls");
-      if (data.twilio) setTwilio(data.twilio);
+      if (data.telephony) setTelephony(data.telephony);
       if (Array.isArray(data.calls)) setCalls(data.calls);
       setError(null);
     } catch (err) {
@@ -114,6 +152,7 @@ export function CallCenterPage({
           model,
           context_mode: callContextMode,
           voice,
+          stt_provider: sttProvider,
         }),
       });
       const data = await res.json();
@@ -190,31 +229,37 @@ export function CallCenterPage({
               AI Call Center
             </h1>
             <p style={{ margin: "2px 0 0", fontSize: 12.5, color: "var(--text-secondary)" }}>
-              Outbound AI phone calls — Twilio Voice · LangGraph · Live Audio Stream
+              AI phone calls — {carrier} Voice · LangGraph · Live Audio Stream
             </p>
           </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {twilio && (
-            <span className={`genui-status-pill ${twilio.configured ? "sent" : "rejected"}`} style={{ fontSize: 11.5 }}>
-              {twilio.configured
-                ? `✓ Twilio Ready · ${twilio.from_number}`
-                : `Twilio Setup Required: ${twilio.missing.join(", ")}`}
+          {telephony && (
+            <span className={`genui-status-pill ${telephony.configured ? "sent" : "rejected"}`} style={{ fontSize: 11.5 }}>
+              {telephony.configured
+                ? `✓ ${carrier} Ready · ${telephony.from_number}`
+                : `${carrier} Setup Required: ${telephony.missing.join(", ")}`}
             </span>
           )}
-          <button
+          {telephony?.provider === "plivo" && (
+            <button type="button" className="btn btn-primary" aria-pressed={showUsage}
+              onClick={() => setShowUsage(!showUsage)}>
+              {showUsage ? "← Calls" : "Usage & costs"}
+            </button>
+          )}
+          {!showUsage && <button
             type="button"
             onClick={() => void loadCalls()}
             className="btn btn-ghost"
             style={{ padding: "7px 12px", fontSize: 12.5 }}
           >
             {refreshing ? "…" : "↻ Refresh"}
-          </button>
+          </button>}
         </div>
       </div>
 
-      <div className="call-page-scroll">
-        {twilio && !twilio.configured && (
+      {showUsage ? <PlivoUsage /> : <div className="call-page-scroll">
+        {telephony && !telephony.configured && (
           <div
             style={{
               padding: "11px 15px",
@@ -226,9 +271,8 @@ export function CallCenterPage({
               lineHeight: 1.5,
             }}
           >
-            <strong>Twilio Setup Required:</strong> Add <code>{twilio.missing.join(", ")}</code> in{" "}
-            <code>ai-telecaller/.env</code> (and expose port <code>8000</code> with{" "}
-            <code>ngrok http 8000</code> for <code>PUBLIC_BASE_URL</code>), then restart the backend.
+            <strong>{carrier} Setup Required:</strong> Add <code>{telephony.missing.join(", ")}</code> in{" "}
+            <code>ai-telecaller/.env</code>, configure the public webhook URLs in <code>TELEPHONY.md</code>, then restart the backend.
           </div>
         )}
 {/* Stats row */}
@@ -319,6 +363,23 @@ export function CallCenterPage({
                     High Context (Deep)
                   </button>
                 </div>
+                <span style={{ color: "var(--text-secondary)", fontWeight: 600, marginLeft: 8 }}>STT:</span>
+                <select
+                  value={sttProvider}
+                  onChange={(e) => onSttChange(e.target.value)}
+                  className="field-control"
+                  style={{ width: "auto", minWidth: 210, padding: "5px 10px", fontSize: 12 }}
+                >
+                  {sttOptions.length === 0 ? (
+                    <option value="sarvam">Sarvam AI · Saaras v4</option>
+                  ) : (
+                    sttOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))
+                  )}
+                </select>
               </div>
               <button
                 type="submit"
@@ -340,6 +401,9 @@ export function CallCenterPage({
             </span>
             <span className="genui-status-pill" style={{ fontSize: 11 }}>
               Voice · {voice}
+            </span>
+            <span className="genui-status-pill" style={{ fontSize: 11 }}>
+              STT · {sttProvider}
             </span>
             <span className="genui-status-pill" style={{ fontSize: 11 }}>
               Memory · {callContextMode === "low" ? "Low (Fast)" : "High (Deep)"}
@@ -393,7 +457,13 @@ export function CallCenterPage({
                 🗂 Call History
               </div>
               <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
-                {filteredCalls.length} of {total} calls
+                {filteredCalls.length} of {total} calls · Total:{" "}
+                <strong style={{ color: "var(--text-primary)" }}>
+                  {formatInr(filteredCalls.reduce((sum, c) => sum + (c.cost?.total_inr ?? 0), 0))}
+                </strong>{" "}
+                (Plivo {formatInr(filteredCalls.reduce((sum, c) => sum + (c.cost?.plivo_inr ?? 0), 0))} · Sarvam{" "}
+                {formatInr(filteredCalls.reduce((sum, c) => sum + (c.cost?.sarvam_inr ?? 0), 0))} · Tokens{" "}
+                {filteredCalls.reduce((sum, c) => sum + (c.cost?.llm_tokens ?? 0), 0).toLocaleString("en-IN")})
               </div>
             </div>
             <div style={{ display: "flex", gap: 6 }}>
@@ -421,7 +491,7 @@ export function CallCenterPage({
 
           {filteredCalls.length === 0 ? (
             <div style={{ padding: 26, textAlign: "center", fontSize: 12.5, color: "var(--text-secondary)" }}>
-              No outbound phone calls{query || statusFilter !== "all" ? " match your filters" : " placed yet"}.
+              No phone calls{query || statusFilter !== "all" ? " match your filters" : " placed yet"}.
             </div>
           ) : (
             <div
@@ -440,6 +510,11 @@ export function CallCenterPage({
                     <th>Number</th>
                     <th>Purpose</th>
                     <th>Model</th>
+                    <th>Duration</th>
+                    <th>Plivo (₹)</th>
+                    <th>Tokens</th>
+                    <th>Sarvam (₹)</th>
+                    <th>Total (₹)</th>
                     <th>Status</th>
                     <th>Transcript</th>
                   </tr>
@@ -473,6 +548,27 @@ export function CallCenterPage({
                         }}
                       >
                         {c.model || "—"}
+                      </td>
+                      <td style={{ whiteSpace: "nowrap", fontSize: 12, color: "var(--text-secondary)" }}>
+                        {formatDuration(c.cost?.duration_seconds ?? 0)}
+                      </td>
+                      <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                        {formatInr(c.cost?.plivo_inr ?? 0)}
+                        {c.cost?.plivo_source === "plivo_cdr" ? (
+                          <span style={{ fontSize: 10, color: "var(--text-muted)", marginLeft: 4 }} title="Exact Plivo CDR">
+                            CDR
+                          </span>
+                        ) : null}
+                      </td>
+                      <td style={{ whiteSpace: "nowrap", fontSize: 12, color: "var(--text-secondary)" }}>
+                        {(c.cost?.llm_tokens ?? 0).toLocaleString("en-IN")}
+                        {c.cost && c.cost.token_inr > 0 ? ` (${formatInr(c.cost.token_inr)})` : ""}
+                      </td>
+                      <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                        {formatInr(c.cost?.sarvam_inr ?? 0)}
+                      </td>
+                      <td style={{ whiteSpace: "nowrap", fontWeight: 700, fontSize: 12.5, color: "var(--text-primary)" }}>
+                        {formatInr(c.cost?.total_inr ?? 0)}
                       </td>
                       <td>
                         <span className={`genui-status-pill ${statusClass(c.status)}`}>
@@ -509,7 +605,7 @@ export function CallCenterPage({
             </div>
           )}
         </div>
-      </div>
+      </div>}
     </div>
   );
 }
