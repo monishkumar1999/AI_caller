@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from "react";
+import { CallDetailsPage, PhoneCallRecord } from "./CallDetailsPage";
 import { PlivoUsage } from "./PlivoUsage";
 
 interface TelephonyStatus {
@@ -7,35 +8,6 @@ interface TelephonyStatus {
   missing: string[];
   from_number: string;
   public_base_url: string;
-}
-
-interface CallCost {
-  duration_seconds: number;
-  plivo_inr: number;
-  plivo_source?: string;
-  koyal_chars: number;
-  llm_tokens: number;
-  token_inr: number;
-  sarvam_seconds: number;
-  sarvam_inr: number;
-  total_inr: number;
-}
-
-interface PhoneCallRecord {
-  id: string;
-  call_sid: string;
-  to_number: string;
-  customer_name: string;
-  purpose: string;
-  provider: string;
-  model: string;
-  context_mode: string;
-  voice: string;
-  stt_provider?: string;
-  status: string;
-  transcript: string;
-  created_at: string;
-  cost?: CallCost;
 }
 
 interface SttOption {
@@ -47,7 +19,9 @@ interface CallCenterPageProps {
   provider: string;
   model: string;
   contextMode: "low" | "high";
+  voiceOptions: SttOption[];
   voice: string;
+  onVoiceChange: (voice: string) => void;
   sttOptions: SttOption[];
   sttProvider: string;
   onSttChange: (stt: string) => void;
@@ -83,7 +57,9 @@ export function CallCenterPage({
   provider,
   model,
   contextMode,
+  voiceOptions,
   voice,
+  onVoiceChange,
   sttOptions,
   sttProvider,
   onSttChange,
@@ -103,6 +79,7 @@ export function CallCenterPage({
   const [statusFilter, setStatusFilter] = useState("all");
   const [refreshing, setRefreshing] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
+  const [selectedCall, setSelectedCall] = useState<PhoneCallRecord | null>(null);
 
   useEffect(() => {
     setCallContextMode(contextMode);
@@ -198,6 +175,10 @@ export function CallCenterPage({
     { label: "Completed", value: completedCount, icon: "✓", tone: "rgba(16, 185, 129, 0.14)", color: "#10b981" },
     { label: "Failed / No Answer", value: failedCount, icon: "✕", tone: "rgba(239, 68, 68, 0.14)", color: "#ef4444" },
   ];
+
+  if (selectedCall) {
+    return <CallDetailsPage call={selectedCall} onBack={() => setSelectedCall(null)} />;
+  }
 
   return (
     <div className="call-page">
@@ -363,6 +344,23 @@ export function CallCenterPage({
                     High Context (Deep)
                   </button>
                 </div>
+                <span style={{ color: "var(--text-secondary)", fontWeight: 600, marginLeft: 8 }}>Voice:</span>
+                <select
+                  value={voice}
+                  onChange={(e) => onVoiceChange(e.target.value)}
+                  className="field-control"
+                  style={{ width: "auto", minWidth: 210, padding: "5px 10px", fontSize: 12 }}
+                >
+                  {voiceOptions.length === 0 ? (
+                    <option value={voice}>{voice}</option>
+                  ) : (
+                    voiceOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))
+                  )}
+                </select>
                 <span style={{ color: "var(--text-secondary)", fontWeight: 600, marginLeft: 8 }}>STT:</span>
                 <select
                   value={sttProvider}
@@ -516,12 +514,12 @@ export function CallCenterPage({
                     <th>Sarvam (₹)</th>
                     <th>Total (₹)</th>
                     <th>Status</th>
-                    <th>Transcript</th>
+                    <th>Details</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredCalls.map((c) => (
-                    <tr key={c.id}>
+                    <tr key={c.id} onClick={() => setSelectedCall(c)} style={{ cursor: "pointer" }}>
                       <td style={{ whiteSpace: "nowrap", color: "var(--text-secondary)" }}>
                         {new Date(c.created_at).toLocaleString()}
                       </td>
@@ -575,28 +573,18 @@ export function CallCenterPage({
                           {statusLabel(c.status)}
                         </span>
                       </td>
-                      <td style={{ minWidth: 240, maxWidth: 340 }}>
-                        {c.transcript ? (
-                          <details>
-                            <summary style={{ cursor: "pointer", fontSize: 11.5, color: "var(--text-secondary)" }}>
-                              View transcript ({c.transcript.split("\n").length} lines)
-                            </summary>
-                            <div
-                              style={{
-                                fontSize: 11.5,
-                                color: "var(--text-body)",
-                                whiteSpace: "pre-wrap",
-                                lineHeight: 1.5,
-                                padding: "4px 0",
-                                maxWidth: 340,
-                              }}
-                            >
-                              {c.transcript}
-                            </div>
-                          </details>
-                        ) : (
-                          <span style={{ color: "var(--text-muted)" }}>—</span>
-                        )}
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedCall(c);
+                          }}
+                          className="btn btn-secondary"
+                          style={{ padding: "5px 10px", fontSize: 11.5 }}
+                        >
+                          View Details →
+                        </button>
                       </td>
                     </tr>
                   ))}

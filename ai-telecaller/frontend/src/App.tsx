@@ -1094,7 +1094,9 @@ export default function App() {
           provider={selectedProvider}
           model={selectedModel}
           contextMode={contextMode}
+          voiceOptions={voices}
           voice={selectedVoice}
+          onVoiceChange={setSelectedVoice}
           sttOptions={sttOptions}
           sttProvider={selectedStt}
           onSttChange={setSelectedStt}

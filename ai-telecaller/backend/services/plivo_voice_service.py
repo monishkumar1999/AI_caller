@@ -32,7 +32,10 @@ _POLLY_FALLBACKS: dict[str, str] = {
 
 
 def use_plivo_getinput(record: dict | None = None) -> bool:
-    """Use Plivo <GetInput> only when explicitly opted in via PLIVO_STT=true and not Tamil (Plivo <GetInput> rejects ta-IN)."""
+    """Use Plivo <GetInput> when selected via stt_provider='plivo' or PLIVO_STT=true (non-Tamil)."""
+    stt = ((record or {}).get("stt_provider") or "").strip().lower()
+    if stt == "plivo":
+        return True
     if os.getenv("PLIVO_STT", "false").strip().lower() != "true":
         return False
     return call_service.call_language(record).lower() != "ta"

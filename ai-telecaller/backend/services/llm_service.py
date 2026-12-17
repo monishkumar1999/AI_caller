@@ -67,6 +67,15 @@ LLM_PROVIDERS: dict[str, ProviderSpec] = {
         models=("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"),
         base_url="https://api.groq.com/openai/v1",
     ),
+    "sarvam": ProviderSpec(
+        label="Sarvam AI",
+        kind="openai_compat",
+        env_key="SARVAM_API_KEY",
+        alt_env_key="SARVAM",
+        default_model="sarvam-105b",
+        models=("sarvam-105b", "sarvam-105b-conversations"),
+        base_url="https://api.sarvam.ai/v1",
+    ),
     "openrouter": ProviderSpec(
         label="OpenRouter",
         kind="openai_compat",
@@ -107,13 +116,15 @@ LLM_PROVIDERS: dict[str, ProviderSpec] = {
 
 def resolve_llm_config(provider_arg: str | None = None, model_arg: str | None = None) -> tuple[str, str]:
     """Resolve the LLM provider and model from request params or env defaults."""
-    provider = (provider_arg or os.getenv("LLM_PROVIDER", "openai")).strip().lower()
+    env_provider = os.getenv("LLM_PROVIDER", "openai").strip().lower()
+    provider = (provider_arg or env_provider).strip().lower()
     if provider not in LLM_PROVIDERS:
         raise ValueError(
             f"Unsupported LLM provider '{provider}'. Choose from: {', '.join(LLM_PROVIDERS)}."
         )
     spec = LLM_PROVIDERS[provider]
-    model = (model_arg or os.getenv("LLM_MODEL") or spec.default_model).strip() or spec.default_model
+    env_model = os.getenv("LLM_MODEL") if provider == env_provider else None
+    model = (model_arg or env_model or spec.default_model).strip() or spec.default_model
     return provider, model
 
 

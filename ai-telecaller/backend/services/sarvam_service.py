@@ -1,9 +1,21 @@
-"""Sarvam AI Speech-to-Text REST client for Tamil, Tanglish, and Indian languages."""
+"""Sarvam AI Speech-to-Text and Text-to-Speech REST client for Tamil, Tanglish, and Indian languages."""
+import base64
 import os
 
 import httpx
 
 SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+
+SARVAM_VOICES: tuple[tuple[str, str, str], ...] = (
+    ("sarvam:priya", "Priya", "Female"),
+    ("sarvam:kavitha", "Kavitha", "Female"),
+    ("sarvam:shruti", "Shruti", "Female"),
+    ("sarvam:shubh", "Shubh", "Male"),
+    ("sarvam:aditya", "Aditya", "Male"),
+    ("sarvam:anand", "Anand", "Male"),
+)
+_VALID_SPEAKERS = {key.split(":", 1)[1] for key, _, _ in SARVAM_VOICES}
 
 _SARVAM_LOCALES: dict[str, str] = {
     "ta": "ta-IN",
@@ -87,3 +99,79 @@ async def transcribe(
     transcript = (payload.get("transcript") or "").strip()
     detected = (payload.get("language_code") or lang).strip()
     return transcript, detected
+
+
+_SCRIPT_RANGES: tuple[tuple[int, int, str], ...] = (
+    (0x0B80, 0x0BFF, "ta-IN"),
+    (0x0900, 0x097F, "hi-IN"),
+    (0x0C00, 0x0C7F, "te-IN"),
+    (0x0C80, 0x0CFF, "kn-IN"),
+    (0x0D00, 0x0D7F, "ml-IN"),
+    (0x0980, 0x09FF, "bn-IN"),
+    (0x0A80, 0x0AFF, "gu-IN"),
+)
+
+
+def infer_tts_language(text: str, default: str = "ta-IN") -> str:
+    """Detect the dominant Indian script or fall back to en-IN for pure Latin text."""
+    counts: dict[str, int] = {}
+    for ch in text:
+        cp = ord(ch)
+        for lo, hi, code in _SCRIPT_RANGES:
+            if lo <= cp <= hi:
+                counts[code] = counts.get(code, 0) + 1
+                break
+    if counts:
+        return max(counts, key=counts.get)  # type: ignore[arg-type]
+    if any(ch.isalpha() for ch in text):
+        return "en-IN"
+    return default
+
+
+async def synthesize(
+    text: str,
+    voice: str = "sarvam:priya",
+    *,
+    phone: bool = False,
+    language: str | None = None,
+) -> bytes:
+    """Synthesize speech via Sarvam Bulbul TTS REST API and return WAV audio bytes."""
+    key = api_key()
+    if not key:
+        raise SarvamError("Sarvam TTS requires SARVAM_API_KEY or SARVAM in .env.")
+    speaker = voice.removeprefix("sarvam:").strip().lower() or "priya"
+    if speaker not in _VALID_SPEAKERS:
+        speaker = "priya"
+    model = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip() or "bulbul:v3"
+    target_lang = language_code(language) if language else infer_tts_language(text)
+    if target_lang == "unknown":
+        target_lang = "ta-IN"
+
+    payload = {
+        "text": text[:2500],
+        "target_language_code": target_lang,
+        "model": model,
+        "speaker": speaker,
+        "speech_sample_rate": 8000 if phone else 22050,
+    }
+    try:
+        client = _get_client()
+        response = await client.post(
+            SARVAM_TTS_URL,
+            headers={"api-subscription-key": key, "Content-Type": "application/json"},
+            json=payload,
+        )
+    except httpx.HTTPError:
+        raise SarvamError("Could not reach Sarvam TTS API.") from None
+
+    if response.status_code != 200:
+        raise SarvamError(f"Sarvam TTS failed (HTTP {response.status_code}).")
+
+    try:
+        data = response.json()
+        audios = data.get("audios") or []
+        if not audios or not isinstance(audios[0], str):
+            raise ValueError("Missing audios payload")
+        return base64.b64decode(audios[0])
+    except Exception:
+        raise SarvamError("Sarvam TTS returned invalid audio payload.") from None

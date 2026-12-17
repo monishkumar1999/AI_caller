@@ -70,13 +70,18 @@ class SpeechBuffer:
         self.pending = data[end:]
         for offset in range(0, end, FRAME):
             pcm = _ulaw_to_pcm16(data[offset:offset + FRAME])
-            energy = float(np.mean(pcm.astype(np.float32) ** 2))
+            frame = pcm.astype(np.float32)
+            frame -= frame.mean()
+            energy = float(np.mean(frame ** 2))
+            zcr = float(np.mean(np.diff(np.signbit(frame)))) if len(frame) > 1 else 0.0
             threshold = max(180, min(500, self.noise * 3))
             if energy > threshold ** 2 and self.is_echo(pcm):
                 # Preserve timing so a real speaker can still interrupt mid-reply.
                 pcm = np.zeros_like(pcm)
-                energy = 0
-            if energy > threshold ** 2:
+                energy = 0.0
+            # Reject electrical static/clicks (extreme ZCR) and low-frequency DC hum unless strong speech.
+            speech_like = energy > threshold ** 2 and (0.01 <= zcr <= 0.48 or energy > 750 ** 2)
+            if speech_like:
                 if not self.frames:
                     self.frames.extend(self.lead)
                     self.lead.clear()
@@ -89,13 +94,13 @@ class SpeechBuffer:
             else:
                 self.consecutive = 0
                 if not self.frames:
-                    self.noise = 0.95 * self.noise + 0.05 * energy ** 0.5
+                    self.noise = 0.95 * self.noise + 0.05 * min(energy ** 0.5, 400.0)
                     self.lead.append(pcm)
                     continue
                 self.silent += 1
             self.frames.append(pcm)
             if self.silent >= self.end_frames or len(self.frames) >= 1500:
-                # A brief yes/no that can interrupt playback must also reach STT.
+                # Require at least 8 voiced frames (160ms) to avoid triggering STT on brief clicks/pops.
                 if self.voiced >= 8:
                     yield "turn", np.concatenate(self.frames)
                 self.frames.clear()
@@ -110,7 +115,7 @@ class CallStream:
         self.call_id = record["id"]
         self.inbound = self.call_id == call_service.inbound_id(carrier.name, record["call_sid"])
         self.stream = ""
-        self.audio = SpeechBuffer(int(os.getenv("CALL_END_SILENCE_MS", "600")))
+        self.audio = SpeechBuffer(int(os.getenv("CALL_END_SILENCE_MS", "900")))
         self.turns = asyncio.Queue(maxsize=4)
         self.playback = None
         self.checkpoint = None
@@ -135,7 +140,7 @@ class CallStream:
                     async for chunk in stream:
                         yield chunk
                 return
-            audio, _ = await asyncio.wait_for(synthesize_speech(text, self.record.get("voice") or None), 15)
+            audio, _ = await asyncio.wait_for(synthesize_speech(text, self.record.get("voice") or None, phone=True), 15)
             data = await asyncio.to_thread(_audio_bytes_to_ulaw_8k, audio, normalize=True)
         if not data:
             raise ValueError("Empty TTS audio")

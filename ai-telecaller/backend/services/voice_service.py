@@ -20,6 +20,8 @@ _KOYAL_LANGUAGES = {
     "kn": "Kannada", "mr": "Marathi", "bn": "Bengali", "gu": "Gujarati",
 }
 VOICE_OPTIONS: list[dict[str, str]] = [
+    *[{"id": key, "label": f"Sarvam Bulbul v3 · {name} ({gender})"}
+      for key, name, gender in sarvam_service.SARVAM_VOICES],
     *[{"id": v.key, "label": f"Plivo Koyal · {_KOYAL_LANGUAGES[v.language]} · {v.name} ({v.gender})"}
       for v in koyal.VOICES.values()],
     {"id": "ta-IN-PallaviNeural", "label": "Tamil · Pallavi (Female)"},
@@ -42,6 +44,7 @@ VOICE_OPTIONS: list[dict[str, str]] = [
 STT_OPTIONS: list[dict[str, str]] = [
     {"id": "auto", "label": "Auto (Sarvam → Groq → Local)"},
     {"id": "sarvam", "label": "Sarvam AI · Saaras v4 (Best Tamil / Tanglish)"},
+    {"id": "plivo", "label": "Plivo · Carrier Speech / Mayna (<GetInput>)"},
     {"id": "groq", "label": "Groq · Whisper Large v3"},
     {"id": "indicconformer", "label": "IndicConformer · Local Tamil (Offline)"},
     {"id": "local", "label": "Faster-Whisper · Local CPU (Offline)"},
@@ -275,6 +278,8 @@ _SCRIPT_VOICES: tuple[tuple[int, int, str, str], ...] = (
 def voice_for_text(text: str, preferred_voice: str | None = None) -> str:
     """Match the response script while keeping the selected synthesis provider."""
     base = (preferred_voice or os.getenv("TTS_VOICE", "ta-IN-PallaviNeural")).strip()
+    if base.startswith("sarvam:"):
+        return base
     is_koyal = base.startswith("koyal:")
     if not is_koyal and (base.startswith("piper:") or "Neural" not in base):
         return base
@@ -303,9 +308,11 @@ def voice_for_text(text: str, preferred_voice: str | None = None) -> str:
     return "en-IN-PrabhatNeural" if male else "en-IN-NeerjaNeural"
 
 
-async def synthesize_speech(text: str, requested_voice: str | None = None) -> tuple[bytes, str]:
+async def synthesize_speech(text: str, requested_voice: str | None = None, *, phone: bool = False) -> tuple[bytes, str]:
     """Synthesize speech audio bytes and return (audio_bytes, media_type)."""
     voice = voice_for_text(text, requested_voice)
+    if voice.startswith("sarvam:"):
+        return await sarvam_service.synthesize(text, voice, phone=phone), "audio/wav"
     if voice.startswith("koyal:"):
         return await koyal.synthesize(text, voice, phone=False), "audio/mpeg"
     if voice.startswith("piper:") or "Neural" not in voice:

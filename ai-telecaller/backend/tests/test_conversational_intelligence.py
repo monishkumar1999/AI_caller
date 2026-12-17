@@ -229,6 +229,73 @@ class ConversationalIntelligenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("<Stream", resp.text)
 
+    async def test_sarvam_tts_option_and_synthesis(self):
+        import base64
+        from services import sarvam_service, voice_service
+
+        self.assertTrue(any(v["id"] == "sarvam:priya" for v in voice_service.VOICE_OPTIONS))
+        self.assertEqual(voice_service.voice_for_text("வணக்கம்", "sarvam:priya"), "sarvam:priya")
+        self.assertEqual(sarvam_service.infer_tts_language("வணக்கம்"), "ta-IN")
+        self.assertEqual(sarvam_service.infer_tts_language("Hello"), "en-IN")
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {"audios": [base64.b64encode(b"RIFFtestwav").decode("ascii")]}
+        fake_client = MagicMock()
+        fake_client.post = AsyncMock(return_value=fake_resp)
+        with (
+            patch.object(sarvam_service, "api_key", return_value="test-key"),
+            patch.object(sarvam_service, "_get_client", return_value=fake_client),
+        ):
+            audio, mime = await voice_service.synthesize_speech("வணக்கம்", "sarvam:priya", phone=True)
+        self.assertEqual(audio, b"RIFFtestwav")
+        self.assertEqual(mime, "audio/wav")
+        sent_json = fake_client.post.call_args.kwargs["json"]
+        self.assertEqual(sent_json["speaker"], "priya")
+        self.assertEqual(sent_json["target_language_code"], "ta-IN")
+        self.assertEqual(sent_json["speech_sample_rate"], 8000)
+
+    def test_sarvam_llm_provider_configured(self):
+        from services import llm_service
+
+        self.assertIn("sarvam", llm_service.LLM_PROVIDERS)
+        provider, model = llm_service.resolve_llm_config("sarvam", None)
+        self.assertEqual(provider, "sarvam")
+        self.assertEqual(model, "sarvam-105b")
+        self.assertEqual(llm_service.LLM_PROVIDERS["sarvam"].base_url, "https://api.sarvam.ai/v1")
+
+    def test_filler_acknowledgements_and_vad_rejects_dc_and_short_clicks(self):
+        from services import call_audio
+
+        for filler in ("ஆ", "ம்ம்", "சரி", "அதான்"):
+            decision = classify_intent(filler)
+            self.assertEqual(decision.intent, "acknowledgement")
+            self.assertFalse(decision.use_rag)
+
+        hint = call_service._telecaller_system_hint("Monish", "CRM enquiry", {"voice": "koyal:ta-nandhini"}, inbound=False)
+        self.assertIn("Never treat 'ஆ', 'ம்ம்', 'சரி', or 'அதான்'", hint)
+        self.assertIn("புரியுது", hint)
+
+        # Verify VAD ignores DC-only / 1-frame clicks and waits 900ms for thinking pauses.
+        vad = call_stream.SpeechBuffer(silence_ms=900)
+        self.assertEqual(vad.end_frames, 45)
+        quiet = b"\xff" * 160
+        tone = (2000 * np.sin(np.arange(160) * 0.4)).astype(np.int16)
+        speech_frame = call_audio._audio_bytes_to_ulaw_8k(call_audio._pcm16_8k_to_wav_bytes(tone))
+        # A single 20ms click followed by silence should not emit a turn.
+        self.assertEqual(list(vad.feed(speech_frame + quiet * 46)), [])
+        # Sustained speech (10 frames) + 44 quiet frames (880ms) is still waiting for thinking pause.
+        self.assertEqual([e for e in vad.feed(speech_frame * 10 + quiet * 44) if e[0] == "turn"], [])
+        # 1 more quiet frame reaches 900ms and emits the turn.
+        turns = [e for e in vad.feed(quiet) if e[0] == "turn"]
+        self.assertEqual(len(turns), 1)
+
+    def test_plivo_stt_option_and_getinput_selection(self):
+        from services import plivo_voice_service, voice_service
+
+        self.assertTrue(any(opt["id"] == "plivo" for opt in voice_service.STT_OPTIONS))
+        self.assertTrue(plivo_voice_service.use_plivo_getinput({"stt_provider": "plivo"}))
+
 
 if __name__ == "__main__":
     unittest.main()

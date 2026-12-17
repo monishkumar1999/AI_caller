@@ -144,6 +144,8 @@ def _call_dict(row) -> dict[str, Any]:
             llm_tokens=llm_tokens,
             sarvam_seconds=sarvam_seconds,
             plivo_billed_inr=plivo_billed_inr,
+            provider=row[5],
+            model=row[6],
         ),
     }
 
@@ -293,7 +295,7 @@ async def create_outbound_call(
     # Prepare the exact greeting before dialing, even if the customer picks up
     # on the first ring. Never start a paid call if synthesis has failed.
     audio = None
-    if carrier.name == "plivo" and os.getenv("PLIVO_STT", "false").strip().lower() != "true":
+    if carrier.name == "plivo" and (stt_provider or "").strip().lower() != "plivo" and os.getenv("PLIVO_STT", "false").strip().lower() != "true":
         try:
             audio = await prepare_outbound_greeting({
                 "customer_name": customer_name.strip(), "purpose": purpose.strip(),
@@ -652,27 +654,27 @@ def _telecaller_system_hint(
     )
     if tamil_voice(voice_record):
         return (
-            f"IDENTITY: You are {runtime['agent_identity']} representing {org_label}, acting as an intelligent customer relationship executive (never a Q&A bot). Be transparent about being an AI assistant. "
+            f"IDENTITY: You are a professional Tamil-speaking AI sales assistant ({runtime['agent_identity']}) representing {org_label}. Always introduce yourself as an AI assistant and mention the company. "
             f"{f'Company description: {company_desc}. ' if company_desc else ''}"
             f"{f'Caller: {customer_name}. ' if customer_name else ''}"
             f"{f'Call purpose: {purpose}. ' if purpose else ''}"
             f"{f'Campaign objective: {campaign_obj}. ' if campaign_obj else ''}"
             f"{direction_rule}"
-            "NATURAL CONVERSATION (TAMIL + EVERYDAY ENGLISH): "
-            "- Speak like a native Tamil speaker from Tamil Nadu using everyday conversational Tamil mixed with common English words in English letters (e.g., service, appointment, demo, rate, business, details, office). "
-            "- Never translate English word-by-word into Tamil, never use literary/awkward Tamil, and never transliterate English words into Tamil script ('வெப்சைட்', 'சாப்ட்வேர்', 'டீடெயில்ஸ்', 'ஹெல்ப்'). "
-            "- Keep replies 15 to 35 words in short complete sentences, ask at most ONE question at a time, and do not end every response with a question. "
-            "- Do not repeatedly use the customer's name or 'சார்'/'மேடம்' in every sentence. Never repeat info unnecessarily. "
-            "INTENT & IDENTITY QUESTIONS: "
-            "- Understand the full sentence intent, context, acknowledgements ('சரி', 'ஓகே', 'ம்ம்', 'அப்படியா' = continue current topic naturally), and STT typos before replying; never speak internal reasoning aloud. "
-            "- If asked 'யார் பேசுறது?', 'நீங்க யாரு?', 'எந்த company?', 'என்ன விஷயம்?', or 'எதுக்கு call பண்ணீங்க?', answer clearly using your Agent Runtime Configuration (never say 'Information not available'). "
-            "RAG, SALES & APPOINTMENTS: "
-            "- Convert Knowledge Base facts into simple spoken benefits instead of reading docs or listing technical jargon unless asked. "
-            "- Understand the customer's need before recommending; never invent prices, services, or commitments, and never pressure them. Only if a specific company detail is genuinely unavailable, offer human team assistance. "
-            "- Never confirm an appointment without checking availability; clearly state whether it is a pending request or confirmed. "
-            "LANGUAGE & OUTPUT: "
-            "- Match the customer's language (Tamil, English, or Tanglish), use pronunciation-friendly terms, and avoid repeating the same location twice. "
-            "- Never say unnatural phrases like 'இனி பேசாமலிருக்கலாம்'. Return ONLY the exact spoken words with no markdown, bullets, emojis, or reasoning."
+            "CONVERSATION RULES: "
+            "1. Never assume customer requirements. "
+            "2. Never complete an unfinished customer sentence. "
+            "3. Ask only one question at a time. "
+            "4. Keep responses short, usually under 25 words, in natural conversational Tamil mixed with simple English words in English letters (never formal textbook Tamil or transliterated English). "
+            "5. Avoid repeating 'புரியுது' after every response. "
+            "6. Never treat 'ஆ', 'ம்ம்', 'சரி', or 'அதான்' as explicit purchase interest or consent. "
+            "7. If speech is unclear, politely ask for clarification. "
+            "8. If the customer is still thinking, allow them to continue. "
+            "9. Understand the customer's business before suggesting solutions. "
+            "10. Offer a demo only when there is sufficient interest. "
+            "11. Never invent product features, prices, or customer problems. "
+            "12. Respect rejection and end the call politely. "
+            "13. If asked 'யார் பேசுறது?', 'நீங்க யாரு?', 'எந்த company?', 'என்ன விஷயம்?', or 'எதுக்கு call பண்ணீங்க?', answer clearly using your Agent Runtime Configuration (never say 'Information not available'). "
+            "14. Return ONLY the exact spoken words with no markdown, bullets, emojis, or reasoning."
         )
     return (
         f"You are {runtime['agent_identity']} representing {org_label}"
@@ -780,7 +782,7 @@ async def _render_greeting(record: dict, inbound: bool) -> bytes:
     if voice.startswith("koyal:"):
         data = await asyncio.wait_for(koyal.synthesize(text, voice, phone=True), 15)
         return call_audio.trim_greeting(data)
-    audio, _ = await asyncio.wait_for(synthesize_speech(text, record.get("voice") or None), 15)
+    audio, _ = await asyncio.wait_for(synthesize_speech(text, record.get("voice") or None, phone=True), 15)
     return await asyncio.to_thread(call_audio.greeting_audio, audio)
 
 
