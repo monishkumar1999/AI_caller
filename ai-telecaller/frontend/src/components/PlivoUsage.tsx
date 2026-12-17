@@ -13,6 +13,26 @@ interface Charge {
   amount: number;
 }
 
+interface CallCostSummary {
+  id: string;
+  to_number: string;
+  customer_name: string;
+  provider: string;
+  model: string;
+  status: string;
+  created_at: string;
+  cost?: {
+    duration_seconds: number;
+    plivo_inr: number;
+    koyal_chars: number;
+    llm_tokens: number;
+    token_inr: number;
+    sarvam_seconds: number;
+    sarvam_inr: number;
+    total_inr: number;
+  };
+}
+
 interface Report {
   start: string;
   end: string;
@@ -70,6 +90,7 @@ export function PlivoUsage() {
   const [end, setEnd] = useState(today);
   const [range, setRange] = useState({ start, end });
   const [data, setData] = useState<Report | null>(null);
+  const [calls, setCalls] = useState<CallCostSummary[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -78,11 +99,22 @@ export function PlivoUsage() {
     setError("");
     setLoading(true);
     setData(null);
-    fetch("/api/plivo/usage?" + new URLSearchParams(range), { signal: controller.signal })
-      .then(async response => {
+    Promise.all([
+      fetch("/api/plivo/usage?" + new URLSearchParams(range), { signal: controller.signal }).then(async response => {
         const result = await response.json();
         if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Could not load usage.");
-        if (!controller.signal.aborted) setData(result);
+        return result as Report;
+      }),
+      fetch("/api/calls", { signal: controller.signal })
+        .then(r => (r.ok ? r.json() : { calls: [] }))
+        .then(res => (Array.isArray(res.calls) ? (res.calls as CallCostSummary[]) : []))
+        .catch(() => [] as CallCostSummary[]),
+    ])
+      .then(([reportData, callRows]) => {
+        if (!controller.signal.aborted) {
+          setData(reportData);
+          setCalls(callRows);
+        }
       })
       .catch(err => { if (!controller.signal.aborted) setError(err.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
@@ -98,8 +130,35 @@ export function PlivoUsage() {
   const speech = data?.koyal;
   const unchanged = range.start === start && range.end === end;
 
+  const totalAppCalls = calls.length;
+  const totalAppDuration = calls.reduce((s, c) => s + (c.cost?.duration_seconds ?? 0), 0);
+  const totalAppPlivo = calls.reduce((s, c) => s + (c.cost?.plivo_inr ?? 0), 0);
+  const totalAppKoyalChars = calls.reduce((s, c) => s + (c.cost?.koyal_chars ?? 0), 0);
+  const totalAppSarvamSec = calls.reduce((s, c) => s + (c.cost?.sarvam_seconds ?? 0), 0);
+  const totalAppSarvamInr = calls.reduce((s, c) => s + (c.cost?.sarvam_inr ?? 0), 0);
+  const totalAppTokens = calls.reduce((s, c) => s + (c.cost?.llm_tokens ?? 0), 0);
+  const totalAppTokenInr = calls.reduce((s, c) => s + (c.cost?.token_inr ?? 0), 0);
+  const totalAppInr = calls.reduce((s, c) => s + (c.cost?.total_inr ?? 0), 0);
+  const inr = (v: number) => "₹" + v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
   return (
     <div className="call-page-scroll">
+      <section className="plivo-report" aria-label="All AI and Calling Usage">
+        <div className="usage-line">
+          <div>
+            <h2>Complete Usage &amp; Cost Report</h2>
+            <p>All recorded calls ({totalAppCalls} calls · {duration(totalAppDuration)}) across Plivo, Sarvam &amp; LLM</p>
+          </div>
+          <strong style={{ fontSize: 20, color: "var(--accent)" }}>{inr(totalAppInr)}</strong>
+        </div>
+        <div className="usage-metrics">
+          <article><span>Plivo + Koyal</span><strong>{inr(totalAppPlivo)}</strong><p>{count(totalAppKoyalChars)} Koyal chars</p></article>
+          <article><span>Sarvam STT</span><strong>{inr(totalAppSarvamInr)}</strong><p>{totalAppSarvamSec.toFixed(1)}s speech</p></article>
+          <article><span>LLM Tokens</span><strong>{inr(totalAppTokenInr)}</strong><p>{count(totalAppTokens)} tokens</p></article>
+          <article><span>Combined Total</span><strong>{inr(totalAppInr)}</strong><p>{totalAppCalls} calls recorded</p></article>
+        </div>
+      </section>
+
       <section className="plivo-report" aria-label="Plivo usage and costs">
         <div className="usage-line">
           <div>

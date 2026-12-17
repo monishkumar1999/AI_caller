@@ -80,6 +80,26 @@ export function CallCenterPage({
   const [refreshing, setRefreshing] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
   const [selectedCall, setSelectedCall] = useState<PhoneCallRecord | null>(null);
+  const [cuttingId, setCuttingId] = useState<string | null>(null);
+
+  const handleCutCall = async (callId: string) => {
+    setCuttingId(callId);
+    setError(null);
+    try {
+      const res = await fetch(`/api/calls/${callId}/hangup`, { method: "POST" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to cut call (${res.status})`);
+      }
+      setSuccessMsg("Call disconnected.");
+      await loadCalls(true);
+      setSelectedCall((prev) => (prev && prev.id === callId ? { ...prev, status: "completed" } : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cut call.");
+    } finally {
+      setCuttingId(null);
+    }
+  };
 
   useEffect(() => {
     setCallContextMode(contextMode);
@@ -177,7 +197,14 @@ export function CallCenterPage({
   ];
 
   if (selectedCall) {
-    return <CallDetailsPage call={selectedCall} onBack={() => setSelectedCall(null)} />;
+    return (
+      <CallDetailsPage
+        call={selectedCall}
+        onBack={() => setSelectedCall(null)}
+        onCutCall={handleCutCall}
+        cutting={cuttingId === selectedCall.id}
+      />
+    );
   }
 
   return (
@@ -574,17 +601,39 @@ export function CallCenterPage({
                         </span>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedCall(c);
-                          }}
-                          className="btn btn-secondary"
-                          style={{ padding: "5px 10px", fontSize: 11.5 }}
-                        >
-                          View Details →
-                        </button>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          {ACTIVE_STATUSES.has(c.status.toLowerCase()) || c.status.toLowerCase() === "initiated" ? (
+                            <button
+                              type="button"
+                              disabled={cuttingId === c.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCutCall(c.id);
+                              }}
+                              className="btn"
+                              style={{
+                                padding: "5px 10px",
+                                fontSize: 11.5,
+                                background: "rgba(239, 68, 68, 0.14)",
+                                color: "#ef4444",
+                                border: "1px solid rgba(239, 68, 68, 0.35)",
+                              }}
+                            >
+                              {cuttingId === c.id ? "Cutting..." : "Cut Call"}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedCall(c);
+                            }}
+                            className="btn btn-secondary"
+                            style={{ padding: "5px 10px", fontSize: 11.5 }}
+                          >
+                            View Details →
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}

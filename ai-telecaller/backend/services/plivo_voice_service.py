@@ -1,9 +1,11 @@
 """Plivo <GetInput> speech recognition + Plivo Koyal TTS voice service."""
 import asyncio
+import io
 import logging
 import os
 from urllib.parse import urlencode
 
+import av
 from plivo import xml as plivoxml
 
 from services import call_service
@@ -42,8 +44,10 @@ def use_plivo_getinput(record: dict | None = None) -> bool:
 
 
 def plivo_asr_language(record: dict | None = None) -> str:
-    """Resolve the Plivo <GetInput> BCP-47 speech recognition locale from the call voice."""
+    """Resolve the Plivo <GetInput> BCP-47 speech recognition locale (avoiding ta-IN which Plivo rejects)."""
     lang = call_service.call_language(record).lower()
+    if lang == "ta":
+        return os.getenv("PLIVO_DEFAULT_ASR_LANG", "en-IN").strip() or "en-IN"
     return _PLIVO_ASR_LOCALES.get(lang, os.getenv("PLIVO_DEFAULT_ASR_LANG", "en-IN").strip() or "en-IN")
 
 
@@ -70,13 +74,34 @@ def _public_base_url() -> str:
     return os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 
+def _wav_to_mp3(wav_bytes: bytes) -> bytes:
+    """Transcode RIFF/WAV bytes (e.g. Sarvam or Piper TTS) to real MP3 for Plivo <Play>."""
+    buf = io.BytesIO(wav_bytes)
+    out = io.BytesIO()
+    with av.open(buf, "r") as inp:
+        in_stream = inp.streams.audio[0]
+        rate = int(in_stream.rate or 22050)
+        with av.open(out, "w", format="mp3") as enc:
+            st = enc.add_stream("libmp3lame", rate=rate)
+            st.cctx.layout = "mono"
+            for frame in inp.decode(audio=0):
+                frame.pts = None
+                for pkt in st.encode(frame):
+                    enc.mux(pkt)
+            for pkt in st.encode(None):
+                enc.mux(pkt)
+    return out.getvalue()
+
+
 async def synthesize_plivo_clip(text: str, voice: str | None = None) -> str | None:
-    """Synthesize reply audio (Plivo Koyal / Edge / Piper) and return its public MP3 URL."""
+    """Synthesize reply audio (Sarvam / Plivo Koyal / Edge / Piper) and return its public MP3 URL."""
     base_url = _public_base_url()
     if not base_url or not text.strip():
         return None
     try:
         audio_bytes, _ = await asyncio.wait_for(synthesize_speech(text, voice), timeout=8.0)
+        if audio_bytes.startswith(b"RIFF"):
+            audio_bytes = await asyncio.to_thread(_wav_to_mp3, audio_bytes)
         clip_id = call_service.cache_audio(audio_bytes)
         return f"{base_url}/api/calls/audio/{clip_id}.mp3"
     except Exception as exc:
@@ -106,6 +131,7 @@ def build_getinput_xml(
     )
     _append_prompt(get_input, prompt_text, audio_url, language)
     response.add(get_input)
+    response.add(plivoxml.RedirectElement(retry_url, method="POST"))
     return response.to_string()
 
 

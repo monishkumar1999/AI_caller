@@ -235,9 +235,17 @@ def classify_intent(
     if _matches_any(lowered, _GENERAL_CHAT_PATTERNS):
         return IntentDecision("general_conversation", False, "general_assistant")
 
-    # Check if an active booking flow is already in progress in recent history.
-    recent_text = " ".join(m.get("content", "").lower() for m in (history or [])[-4:])
-    if any(kw in recent_text for kw in ("appointment", "book", "schedule", "demo", "callback", "அப்பாயின்ட்மென்ட்", "டெமோ")):
+    # Continue an active booking flow only if the assistant just asked for booking/contact details
+    # and has not already confirmed it.
+    last_assistant = next(
+        (m.get("content", "").lower() for m in reversed(history or []) if m.get("role") == "assistant"),
+        "",
+    )
+    if (
+        last_assistant
+        and "confirm" not in last_assistant
+        and any(kw in last_assistant for kw in ("preferred time", "phone number", "email", "பெயர்", "நேரம்"))
+    ):
         return IntentDecision("appointment_request", True, "support_scheduler")
 
     # Unknown intent: only hit RAG if it looks like an actual domain/factual question.

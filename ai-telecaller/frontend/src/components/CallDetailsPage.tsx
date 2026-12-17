@@ -30,6 +30,8 @@ export interface PhoneCallRecord {
 interface CallDetailsPageProps {
   call: PhoneCallRecord;
   onBack: () => void;
+  onCutCall?: (callId: string) => void;
+  cutting?: boolean;
 }
 
 function formatInr(amount: number): string {
@@ -62,9 +64,10 @@ function parseTranscriptLines(transcript: string): Array<{ speaker: "AI" | "Call
     });
 }
 
-export function CallDetailsPage({ call, onBack }: CallDetailsPageProps) {
+export function CallDetailsPage({ call, onBack, onCutCall, cutting = false }: CallDetailsPageProps) {
   const cost = call.cost;
   const turns = parseTranscriptLines(call.transcript || "");
+  const isActive = ["queued", "initiated", "in-progress", "ringing", "dialing"].includes(call.status.toLowerCase());
 
   return (
     <section className="chat-workspace" style={{ overflowY: "auto" }}>
@@ -87,9 +90,28 @@ export function CallDetailsPage({ call, onBack }: CallDetailsPageProps) {
             </div>
           </div>
         </div>
-        <span className={`genui-status-pill ${statusClass(call.status)}`} style={{ textTransform: "capitalize" }}>
-          {call.status.replace(/[-_]/g, " ")}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {isActive && onCutCall ? (
+            <button
+              type="button"
+              disabled={cutting}
+              onClick={() => onCutCall(call.id)}
+              className="btn"
+              style={{
+                padding: "6px 12px",
+                fontSize: 12,
+                background: "rgba(239, 68, 68, 0.14)",
+                color: "#ef4444",
+                border: "1px solid rgba(239, 68, 68, 0.35)",
+              }}
+            >
+              {cutting ? "Cutting..." : "Cut Call"}
+            </button>
+          ) : null}
+          <span className={`genui-status-pill ${statusClass(call.status)}`} style={{ textTransform: "capitalize" }}>
+            {call.status.replace(/[-_]/g, " ")}
+          </span>
+        </div>
       </header>
 
       <div className="call-page-body">

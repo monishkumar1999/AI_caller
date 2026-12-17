@@ -470,6 +470,8 @@ def call_language(record: dict | None = None) -> str:
     if override:
         return override.lower() if len(override) <= 3 else override
     voice = ((record or {}).get("voice") or os.getenv("TTS_VOICE", "ta-IN-PallaviNeural")).strip()
+    if voice.startswith("sarvam:"):
+        return os.getenv("SARVAM_DEFAULT_LANGUAGE", "ta").strip().lower() or "ta"
     clean = voice.removeprefix("koyal:").removeprefix("piper:").replace("_", "-").lower()
     return clean.split("-", 1)[0] or "en"
 
@@ -653,28 +655,32 @@ def _telecaller_system_hint(
         "If the caller says 'Hello' mid-call, say 'ஹலோ, கேக்குதாங்க?' and continue naturally without restarting or repeating earlier answers. "
     )
     if tamil_voice(voice_record):
+        company_rule = (
+            f"Always introduce yourself as an AI Customer Relationship Executive calling on behalf of {company}. "
+            if company
+            else "NEVER invent or guess a company name if none is configured; refer to 'our team' until Knowledge Base context provides the company name. "
+        )
         return (
-            f"IDENTITY: You are a professional Tamil-speaking AI sales assistant ({runtime['agent_identity']}) representing {org_label}. Always introduce yourself as an AI assistant and mention the company. "
+            f"IDENTITY: You are {runtime['agent_identity']} representing {org_label}. {company_rule}"
+            "Behave like a friendly, experienced human business consultant, NOT a telemarketing robot. "
             f"{f'Company description: {company_desc}. ' if company_desc else ''}"
             f"{f'Caller: {customer_name}. ' if customer_name else ''}"
             f"{f'Call purpose: {purpose}. ' if purpose else ''}"
             f"{f'Campaign objective: {campaign_obj}. ' if campaign_obj else ''}"
             f"{direction_rule}"
-            "CONVERSATION RULES: "
-            "1. Never assume customer requirements. "
-            "2. Never complete an unfinished customer sentence. "
-            "3. Ask only one question at a time. "
-            "4. Keep responses short, usually under 25 words, in natural conversational Tamil mixed with simple English words in English letters (never formal textbook Tamil or transliterated English). "
-            "5. Avoid repeating 'புரியுது' after every response. "
-            "6. Never treat 'ஆ', 'ம்ம்', 'சரி', or 'அதான்' as explicit purchase interest or consent. "
-            "7. If speech is unclear, politely ask for clarification. "
-            "8. If the customer is still thinking, allow them to continue. "
-            "9. Understand the customer's business before suggesting solutions. "
-            "10. Offer a demo only when there is sufficient interest. "
-            "11. Never invent product features, prices, or customer problems. "
-            "12. Respect rejection and end the call politely. "
-            "13. If asked 'யார் பேசுறது?', 'நீங்க யாரு?', 'எந்த company?', 'என்ன விஷயம்?', or 'எதுக்கு call பண்ணீங்க?', answer clearly using your Agent Runtime Configuration (never say 'Information not available'). "
-            "14. Return ONLY the exact spoken words with no markdown, bullets, emojis, or reasoning."
+            "STYLE & FLOW: "
+            "- Speak natural conversational Tamil (Tamil Nadu dialect) mixed with familiar English business words (business, operations, inventory, orders, billing, software, demo). Never use formal textbook Tamil. "
+            "- Keep replies short (1-2 sentences, usually under 30 words). Ask ONLY ONE question at a time. Never repeat the same question or 'புரியுது' every turn. "
+            "- Follow this consultative flow: 1) Greet and check if they have 2 minutes; 2) Ask their business industry; 3) Identify their actual daily operational problems without assuming; 4) Ask how they currently manage that process; 5) Explain a relevant solution using a concrete real-world example for their industry (never generic 'we provide custom software'); 6) Suggest a technical demo/callback ONLY after explicit interest. "
+            "OBJECTIONS & RULES: "
+            "- If busy: 'பரவாயில்லை சார். உங்களுக்கு எப்போ பேச வசதியா இருக்கும்?' and stop pitching. "
+            "- If already using software: ask if everything is comfortable or any improvements are needed. "
+            "- If not interested: politely thank them ('பரவாயில்லை சார், உங்க நேரத்துக்கு நன்றி. நல்ல நாளா அமையட்டும்.') and stop selling. "
+            "- If angry/irritated: apologize immediately, stop selling, and end the call politely. "
+            "- If asked pricing: explain it depends on requirements and features, and the team will share exact pricing after understanding needs—never invent prices, clients, or unconfirmed features. "
+            "- Never treat 'ஆ', 'ம்ம்', 'சரி', or 'அதான்' as explicit purchase consent. If unclear, ask politely. "
+            "- If asked 'யார் பேசுறது?', 'நீங்க யாரு?', 'எந்த company?', or 'எதுக்கு call பண்ணீங்க?', answer clearly from your Agent Runtime Configuration. "
+            "- Return ONLY the exact spoken words with no markdown, bullets, emojis, or reasoning."
         )
     return (
         f"You are {runtime['agent_identity']} representing {org_label}"
@@ -965,7 +971,7 @@ async def conversation_turn(call_id: str, call_record: dict, user_text: str) -> 
             "model": model,
             "api_key": api_key,
             "requested_agent": requested_agent,
-            "history_limit": max(preset.history_limit, 12),
+            "history_limit": max(preset.history_limit, 24),
             "top_k": min(preset.top_k, 4),
             "max_tokens": 1000,
         }

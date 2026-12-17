@@ -639,6 +639,25 @@ async def start_outbound_call(request: OutboundCallRequest):
         raise HTTPException(status_code=502, detail="Call request failed. Check carrier logs before retrying.") from None
 
 
+@app.post("/api/calls/{call_id}/hangup")
+async def hangup_call(call_id: str):
+    """Manually disconnect an active or ringing call from the UI."""
+    record = await call_service.get_phone_call(call_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Call not found.")
+    if record["status"] in call_service.FINAL_STATUSES:
+        return {"status": record["status"], "hung_up": True}
+
+    carrier, _ = telephony.configuration()
+    hung_up = False
+    if carrier and record.get("call_sid"):
+        hung_up = await carrier.hangup(record["call_sid"])
+    call_stream.end_stream(call_id)
+    final_status = "cancelled" if record["status"] in {"queued", "initiated", "ringing"} else "completed"
+    await call_service.update_phone_call_status(call_id=call_id, status=final_status)
+    return {"status": final_status, "hung_up": hung_up}
+
+
 async def _signed_callback(request: Request, provider: str):
     carrier, _ = telephony.configuration()
     if not carrier or carrier.name != provider:

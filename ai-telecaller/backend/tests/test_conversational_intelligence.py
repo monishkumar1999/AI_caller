@@ -190,9 +190,15 @@ class ConversationalIntelligenceTests(unittest.IsolatedAsyncioTestCase):
         stream = call_stream.CallStream(socket, carrier, record)
         stream.stream = "s1"
 
-        # Verify interruption increments generation so stale speak is skipped.
+        # Verify interruption only increments generation while AI playback is active (not while thinking).
+        await stream.interrupt()
+        self.assertEqual(stream.generation, 0)
+        stream.playback = asyncio.create_task(asyncio.sleep(1))
         await stream.interrupt()
         self.assertEqual(stream.generation, 1)
+        await asyncio.sleep(0)
+        self.assertTrue(stream.playback.cancelled())
+        stream.playback = None
         await stream.speak("stale reply", generation=0)
         self.assertIsNone(stream.playback)
 
@@ -295,6 +301,51 @@ class ConversationalIntelligenceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(any(opt["id"] == "plivo" for opt in voice_service.STT_OPTIONS))
         self.assertTrue(plivo_voice_service.use_plivo_getinput({"stt_provider": "plivo"}))
+
+    def test_manual_hangup_endpoint_cuts_active_call(self):
+        fake_carrier = MagicMock()
+        fake_carrier.hangup = AsyncMock(return_value=True)
+        record = {"id": "77777777-7777-4777-8777-777777777777", "call_sid": "sid-7", "status": "in-progress"}
+        with (
+            patch("server.call_service.get_phone_call", AsyncMock(return_value=record)),
+            patch("server.telephony.configuration", return_value=(fake_carrier, {})),
+            patch("server.call_stream.end_stream") as end_stream_mock,
+            patch("server.call_service.update_phone_call_status", AsyncMock()) as update_mock,
+        ):
+            client = TestClient(server.app)
+            resp = client.post("/api/calls/77777777-7777-4777-8777-777777777777/hangup")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"status": "completed", "hung_up": True})
+        fake_carrier.hangup.assert_awaited_once_with("sid-7")
+        end_stream_mock.assert_called_once_with("77777777-7777-4777-8777-777777777777")
+        update_mock.assert_awaited_once_with(call_id="77777777-7777-4777-8777-777777777777", status="completed")
+
+    async def test_plivo_clip_converts_sarvam_wav_to_mp3(self):
+        import io, wave
+        from services import plivo_voice_service
+
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as w:
+            w.setparams((1, 2, 22050, 0, "NONE", ""))
+            w.writeframes((1000 * np.sin(np.arange(2205) * 0.1)).astype(np.int16).tobytes())
+
+        with (
+            patch.object(plivo_voice_service, "_public_base_url", return_value="https://example.com"),
+            patch.object(plivo_voice_service, "synthesize_speech", AsyncMock(return_value=(wav_buf.getvalue(), "audio/wav"))),
+        ):
+            url = await plivo_voice_service.synthesize_plivo_clip("வணக்கம்", "sarvam:priya")
+        self.assertIsNotNone(url)
+        clip_id = url.rsplit("/", 1)[-1].removesuffix(".mp3")
+        cached = call_service.get_cached_audio(clip_id)
+        self.assertIsNotNone(cached)
+        self.assertFalse(cached.startswith(b"RIFF"))
+        self.assertTrue(cached.startswith(b"ID3") or cached[:2] in (b"\xff\xfb", b"\xff\xf3"))
+
+    def test_sarvam_voice_language_and_plivo_asr_never_uses_ta_in(self):
+        from services import plivo_voice_service
+
+        self.assertEqual(call_service.call_language({"voice": "sarvam:priya"}), "ta")
+        self.assertEqual(plivo_voice_service.plivo_asr_language({"voice": "koyal:ta-nandhini"}), "en-IN")
 
 
 if __name__ == "__main__":

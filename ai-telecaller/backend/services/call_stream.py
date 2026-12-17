@@ -30,10 +30,20 @@ def end_stream(call_id: str) -> None:
 class SpeechBuffer:
     """Reframe variable-size packets before measuring speech and trailing silence."""
 
-    def __init__(self, silence_ms: int = 360):
+    def __init__(
+        self,
+        silence_ms: int = 360,
+        *,
+        min_rms: float = 180.0,
+        max_rms: float = 500.0,
+        min_voiced_frames: int = 8,
+    ):
         self.pending = b""
         self.lead = deque(maxlen=10)  # 200 ms of quiet consonants before onset
         self.end_frames = max(16, min(75, silence_ms // 20))
+        self.min_rms = min_rms
+        self.max_rms = max_rms
+        self.min_voiced_frames = min_voiced_frames
         self.noise = 80.0
         self.reference = np.empty(0, dtype=np.float32)
         self.reference_until = 0.0
@@ -74,7 +84,7 @@ class SpeechBuffer:
             frame -= frame.mean()
             energy = float(np.mean(frame ** 2))
             zcr = float(np.mean(np.diff(np.signbit(frame)))) if len(frame) > 1 else 0.0
-            threshold = max(180, min(500, self.noise * 3))
+            threshold = max(self.min_rms, min(self.max_rms, self.noise * 3.2))
             if energy > threshold ** 2 and self.is_echo(pcm):
                 # Preserve timing so a real speaker can still interrupt mid-reply.
                 pcm = np.zeros_like(pcm)
@@ -86,10 +96,10 @@ class SpeechBuffer:
                     self.frames.extend(self.lead)
                     self.lead.clear()
                 self.voiced += 1
-                # Require sustained, louder speech (160 ms > 750 RMS) before interrupting AI playback.
-                self.consecutive = self.consecutive + 1 if energy > 750 ** 2 else 0
+                # Require sustained, louder speech-like audio (200 ms > 950 RMS) before interrupting AI playback.
+                self.consecutive = self.consecutive + 1 if (speech_like and energy > 950 ** 2) else 0
                 self.silent = 0
-                if self.consecutive == 8:
+                if self.consecutive == 10:
                     yield "speech", None
             else:
                 self.consecutive = 0
@@ -100,8 +110,8 @@ class SpeechBuffer:
                 self.silent += 1
             self.frames.append(pcm)
             if self.silent >= self.end_frames or len(self.frames) >= 1500:
-                # Require at least 8 voiced frames (160ms) to avoid triggering STT on brief clicks/pops.
-                if self.voiced >= 8:
+                # Require sustained foreground speech to avoid triggering STT on background noise.
+                if self.voiced >= self.min_voiced_frames:
                     yield "turn", np.concatenate(self.frames)
                 self.frames.clear()
                 self.voiced = self.silent = self.consecutive = 0
@@ -115,7 +125,12 @@ class CallStream:
         self.call_id = record["id"]
         self.inbound = self.call_id == call_service.inbound_id(carrier.name, record["call_sid"])
         self.stream = ""
-        self.audio = SpeechBuffer(int(os.getenv("CALL_END_SILENCE_MS", "900")))
+        self.audio = SpeechBuffer(
+            int(os.getenv("CALL_END_SILENCE_MS", "900")),
+            min_rms=float(os.getenv("VAD_MIN_RMS", "380")),
+            max_rms=float(os.getenv("VAD_MAX_RMS", "1200")),
+            min_voiced_frames=int(os.getenv("VAD_MIN_VOICED_FRAMES", "14")),
+        )
         self.turns = asyncio.Queue(maxsize=4)
         self.playback = None
         self.checkpoint = None
@@ -175,14 +190,15 @@ class CallStream:
             self.checkpoint = None
 
     async def interrupt(self):
+        if not (self.playback and not self.playback.done()):
+            return
         self.generation += 1
-        if self.playback and not self.playback.done():
-            queued = self.checkpoint is not None
-            self.playback.cancel()
-            logger.info("Interrupted playback for %s (queued=%s)", self.call_id, queued)
-            if queued:
-                await self.socket.send_json(self.carrier.clear(self.stream))
-            self.checkpoint = None
+        queued = self.checkpoint is not None
+        self.playback.cancel()
+        logger.info("Interrupted playback for %s (queued=%s)", self.call_id, queued)
+        if queued:
+            await self.socket.send_json(self.carrier.clear(self.stream))
+        self.checkpoint = None
 
     async def speak(self, text: str, generation: int, *, greeting: bool = False):
         if generation != self.generation:
